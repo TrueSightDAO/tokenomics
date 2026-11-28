@@ -296,7 +296,9 @@ function readDonationMintSentinels_() {
 }
 
 /** Read the governor-controlled `ALLOW SENTINELS` switch at `Governors!E12`.
- *  Returns true when Sentinel signatures may mint. Never throws — a lookup failure returns
+ *  ADVISORY / TELEMETRY ONLY since 2026-11-29 — this cell NO LONGER gates authorization.
+ *  A contributor flagged `Is Sentinel = TRUE` may mint regardless of this value; see
+ *  resolveDonationMintSigner_. Retained so the governor can still express intent, and the
  *  the documented default rather than taking the whole mint pipeline down. */
 function readDonationMintAllowSentinels_() {
   try {
@@ -330,12 +332,25 @@ function resolveDonationMintSigner_(publicSignature) {
   if (!signerName) return { isAuthorized: false, isGovernor: false, isSentinel: false, signerName: '' };
   var key = signerName.toLowerCase();
   var isGovernor = !!readDonationMintGovernors_()[key];
-  // A signer flagged `Is Sentinel` is only *eligible*; the governor-controlled
-  // ALLOW SENTINELS switch decides whether that eligibility is actually granted.
+  // A signer flagged `Is Sentinel` is authorized IN ITS OWN RIGHT (Gary 2026-11-29: "ensure
+  // that if either submitted by governor or sentinel it will go through"). Authorization is
+  // therefore `governor OR sentinel`, full stop.
+  //
+  // The ALLOW SENTINELS cell is still read, but it is ADVISORY ONLY and must never be able to
+  // BLOCK a Sentinel. Gating eligibility on it is precisely what produced
+  // REJECTED_SENTINELS_DISABLED while E12 sat at FALSE — the switch silently outranked the
+  // roster's own Is Sentinel flag.
   var isSentinelFlagged = !!readDonationMintSentinels_()[key];
-  var sentinelAllowed = readDonationMintAllowSentinels_();
-  var isSentinel = isSentinelFlagged && sentinelAllowed;
-  var isSentinelBlocked = isSentinelFlagged && !sentinelAllowed;
+  var sentinelSwitchOn = readDonationMintAllowSentinels_();
+  var isSentinel = isSentinelFlagged;
+  var isSentinelBlocked = false;
+  if (isSentinelFlagged && !sentinelSwitchOn) {
+    // Visible in the execution log, but deliberately non-blocking.
+    Logger.log(
+      'resolveDonationMintSigner_: Sentinel "' + signerName + '" authorized. ' +
+      'ALLOW SENTINELS reads FALSE but is advisory only and does not gate the mint.'
+    );
+  }
   return {
     isAuthorized: isGovernor || isSentinel,
     isGovernor: isGovernor,
