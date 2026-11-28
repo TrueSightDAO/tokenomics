@@ -23,7 +23,10 @@
  *
  *     2. **Governor authorization (Pattern A)** — signer's public key must
  *        resolve to a contributor name in `Contributors Digital Signatures`,
- *        AND that name must appear in the `Governors` tab. Mirrors the same
+ *        AND that name must appear in the `Governors` tab **OR** be flagged
+ *        `Is Sentinel = TRUE` on `Contributors contact information` col W.
+ *        (Sentinels added 2026-11-29 per Gary: governor-equivalent operational
+ *        rights, no voting rights.) Mirrors the same
  *        Pattern A check used by `dapp_permission_change_handler.gs`. Edgar's
  *        upstream `governor_authority` stamp on Telegram Chat Logs col S is
  *        NOT trusted as authoritative — the scanner verifies independently.
@@ -109,7 +112,25 @@ var DONATION_MINT_SCAN_BATCH = 200;
 var DONATION_MINT_GOVERNORS_SPREADSHEET_ID = '1GE7PUq-UT6x2rBN-Q2ksogbWpgyuh2SaxJyG_uEK6PU';
 var DONATION_MINT_GOVERNORS_SHEET_NAME = 'Governors';
 var DONATION_MINT_GOVERNORS_FIRST_ROW = 2;
+
+/** Governor-controlled kill-switch for Sentinel mint rights.
+ *  The label `ALLOW SENTINELS` sits on `Governors!D12` with its value at `E12`. Before this
+ *  constant family existed the label was decorative — nothing read it, so toggling it did
+ *  nothing. Now it is the single lever that decides whether a Sentinel signature may mint.
+ *  Precedence: an explicit TRUE/FALSE is always honoured. A blank, unparseable or unreadable
+ *  cell falls back to DONATION_MINT_ALLOW_SENTINELS_DEFAULT so a transient Sheets read error
+ *  cannot silently revoke every Sentinel's mint rights. */
+var DONATION_MINT_ALLOW_SENTINELS_CELL = 'E12';
+var DONATION_MINT_ALLOW_SENTINELS_DEFAULT = true;
 var DONATION_MINT_SIGS_SHEET_NAME = 'Contributors Digital Signatures';
+
+/** Sentinel lookup — "Contributors contact information" col A (name) / col W (Is Sentinel).
+ *  Same tab + column the tree-planting and plot-invalidation handlers already use. Sentinels are
+ *  governor-equivalent operational agents WITHOUT voting rights, so they may submit donation mints
+ *  but are never counted against the 10 governor positions on the Governors tab. */
+var DONATION_MINT_CONTACT_SHEET_NAME = 'Contributors contact information';
+var DONATION_MINT_CONTACT_SENTINEL_COL = 22; // 0-based → column W ("Is Sentinel")
+var DONATION_MINT_CONTACT_FIRST_ROW = 4;     // row 3 is the header row on this tab
 
 /** Visual proof must point at the TrueSightDAO org GitHub. */
 var DONATION_MINT_PROOF_URL_REGEX = /^https?:\/\/(www\.)?github\.com\/TrueSightDAO\//i;
@@ -124,7 +145,7 @@ var DONATION_PLEDGE_HEADERS = [
   'created_at_utc',
   'telegram_update_id',
   'telegram_message_id',
-  'status',                 // minted | REJECTED_INVALID_CURRENCY | REJECTED_NOT_GOVERNOR | REJECTED_NO_VISUAL_PROOF | REJECTED_INVALID_PROOF_URL | REJECTED_MISSING_QR_ID | REJECTED_QR_CODE_COLLISION | error
+  'status',                 // minted | REJECTED_INVALID_CURRENCY | REJECTED_NOT_AUTHORIZED | REJECTED_NO_VISUAL_PROOF | REJECTED_INVALID_PROOF_URL | REJECTED_MISSING_QR_ID | REJECTED_QR_CODE_COLLISION | error
   'qr_code',
   'currency',
   'donor_name',
@@ -248,19 +269,86 @@ function readDonationMintActiveSignatures_() {
   return out;
 }
 
-/** Look up donor's signer name by signature, then check if name is a governor.
- *  Returns { isGovernor: bool, signerName: string }. */
-function resolveDonationMintGovernor_(publicSignature) {
+/** Lower-cased set of contributor names flagged as Sentinels on
+ *  `Contributors contact information` col W ("Is Sentinel"). */
+function readDonationMintSentinels_() {
+  var out = {};
+  try {
+    var ss = SpreadsheetApp.openById(DONATION_MINT_GOVERNORS_SPREADSHEET_ID);
+    var ws = ss.getSheetByName(DONATION_MINT_CONTACT_SHEET_NAME);
+    if (!ws) return out;
+    var last = ws.getLastRow();
+    if (last < DONATION_MINT_CONTACT_FIRST_ROW) return out;
+    var rows = ws.getRange(
+      DONATION_MINT_CONTACT_FIRST_ROW, 1,
+      last - DONATION_MINT_CONTACT_FIRST_ROW + 1,
+      DONATION_MINT_CONTACT_SENTINEL_COL + 1
+    ).getValues();
+    rows.forEach(function (row) {
+      var name = String(row[0] || '').trim();
+      var flag = String(row[DONATION_MINT_CONTACT_SENTINEL_COL] || '').trim().toUpperCase();
+      if (name && flag === 'TRUE') out[name.toLowerCase()] = name;
+    });
+  } catch (e) {
+    Logger.log('readDonationMintSentinels_ lookup failed: ' + e.message);
+  }
+  return out;
+}
+
+/** Read the governor-controlled `ALLOW SENTINELS` switch at `Governors!E12`.
+ *  Returns true when Sentinel signatures may mint. Never throws — a lookup failure returns
+ *  the documented default rather than taking the whole mint pipeline down. */
+function readDonationMintAllowSentinels_() {
+  try {
+    var ss = SpreadsheetApp.openById(DONATION_MINT_GOVERNORS_SPREADSHEET_ID);
+    var ws = ss.getSheetByName(DONATION_MINT_GOVERNORS_SHEET_NAME);
+    if (!ws) return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+    var raw = String(
+      ws.getRange(DONATION_MINT_ALLOW_SENTINELS_CELL).getValue() || ''
+    ).trim().toUpperCase();
+    if (raw === 'TRUE') return true;
+    if (raw === 'FALSE') return false;
+    return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+  } catch (e) {
+    Logger.log('readDonationMintAllowSentinels_ lookup failed: ' + e.message);
+    return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+  }
+}
+
+/** Resolve the signer's name from their RSA public signature, then decide whether they are an
+ *  authorized operator. Authorization = **governor OR sentinel** (per Gary 2026-11-29: the mint
+ *  gate must accept Sentinel signatures, not just Governors). Sentinels get governor-equivalent
+ *  operational privileges but no voting rights, so they are looked up on the contact tab's
+ *  `Is Sentinel` column rather than the Governors tab — this keeps `Governors` exclusively the
+ *  10 voting positions and stops a sentinel grant from silently consuming a governor slot.
+ *  Returns { isAuthorized, isGovernor, isSentinel, signerName }. */
+function resolveDonationMintSigner_(publicSignature) {
   var pk = String(publicSignature || '').replace(/\s+/g, '').trim();
-  if (!pk) return { isGovernor: false, signerName: '' };
+  if (!pk) return { isAuthorized: false, isGovernor: false, isSentinel: false, signerName: '' };
   var sigs = readDonationMintActiveSignatures_();
   var signerName = sigs[pk] || '';
-  if (!signerName) return { isGovernor: false, signerName: '' };
-  var governors = readDonationMintGovernors_();
+  if (!signerName) return { isAuthorized: false, isGovernor: false, isSentinel: false, signerName: '' };
+  var key = signerName.toLowerCase();
+  var isGovernor = !!readDonationMintGovernors_()[key];
+  // A signer flagged `Is Sentinel` is only *eligible*; the governor-controlled
+  // ALLOW SENTINELS switch decides whether that eligibility is actually granted.
+  var isSentinelFlagged = !!readDonationMintSentinels_()[key];
+  var sentinelAllowed = readDonationMintAllowSentinels_();
+  var isSentinel = isSentinelFlagged && sentinelAllowed;
+  var isSentinelBlocked = isSentinelFlagged && !sentinelAllowed;
   return {
-    isGovernor: !!governors[signerName.toLowerCase()],
+    isAuthorized: isGovernor || isSentinel,
+    isGovernor: isGovernor,
+    isSentinel: isSentinel,
+    isSentinelBlocked: isSentinelBlocked,
     signerName: signerName
   };
+}
+
+/** Backwards-compatible alias: older call sites / tests referenced
+ *  `resolveDonationMintGovernor_`. Delegates to the governor-or-sentinel resolver. */
+function resolveDonationMintGovernor_(publicSignature) {
+  return resolveDonationMintSigner_(publicSignature);
 }
 
 /** Validate a parsed event and decide a pre-mint disposition.
@@ -324,13 +412,18 @@ function validateDonationMintEvent_(fields, fullMessage) {
     });
   }
 
-  var gov = resolveDonationMintGovernor_(submittedBy);
-  if (!gov.isGovernor) {
+  var gov = resolveDonationMintSigner_(submittedBy);
+  if (!gov.isAuthorized) {
+    // Distinguish the two very different rejection causes. Collapsing them into one message
+    // is what hid the original bug: a Sentinel being denied looked identical to a stranger.
+    var rejectMessage = gov.isSentinelBlocked
+      ? 'Signer is a Sentinel but ALLOW SENTINELS is FALSE on the Governors tab (signer=' + (gov.signerName || '<unresolved>') + ')'
+      : 'Signer is neither a Governor nor a Sentinel (signer=' + (gov.signerName || '<unresolved>') + ')';
     return Object.assign({}, base, {
       ok: false,
-      status: 'REJECTED_NOT_GOVERNOR',
+      status: gov.isSentinelBlocked ? 'REJECTED_SENTINELS_DISABLED' : 'REJECTED_NOT_AUTHORIZED',
       governor_name: gov.signerName,
-      error_message: 'Signer is not in Governors tab (signer=' + (gov.signerName || '<unresolved>') + ')'
+      error_message: rejectMessage
     });
   }
 
@@ -351,7 +444,8 @@ function validateDonationMintEvent_(fields, fullMessage) {
   return Object.assign({}, base, {
     ok: true,
     status: 'minted',
-    governor_name: gov.signerName
+    governor_name: gov.signerName,
+    authority: gov.isGovernor ? 'governor' : 'sentinel'
   });
 }
 
