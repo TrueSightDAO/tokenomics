@@ -112,6 +112,16 @@ var DONATION_MINT_SCAN_BATCH = 200;
 var DONATION_MINT_GOVERNORS_SPREADSHEET_ID = '1GE7PUq-UT6x2rBN-Q2ksogbWpgyuh2SaxJyG_uEK6PU';
 var DONATION_MINT_GOVERNORS_SHEET_NAME = 'Governors';
 var DONATION_MINT_GOVERNORS_FIRST_ROW = 2;
+
+/** Governor-controlled kill-switch for Sentinel mint rights.
+ *  The label `ALLOW SENTINELS` sits on `Governors!D12` with its value at `E12`. Before this
+ *  constant family existed the label was decorative — nothing read it, so toggling it did
+ *  nothing. Now it is the single lever that decides whether a Sentinel signature may mint.
+ *  Precedence: an explicit TRUE/FALSE is always honoured. A blank, unparseable or unreadable
+ *  cell falls back to DONATION_MINT_ALLOW_SENTINELS_DEFAULT so a transient Sheets read error
+ *  cannot silently revoke every Sentinel's mint rights. */
+var DONATION_MINT_ALLOW_SENTINELS_CELL = 'E12';
+var DONATION_MINT_ALLOW_SENTINELS_DEFAULT = true;
 var DONATION_MINT_SIGS_SHEET_NAME = 'Contributors Digital Signatures';
 
 /** Sentinel lookup — "Contributors contact information" col A (name) / col W (Is Sentinel).
@@ -285,6 +295,26 @@ function readDonationMintSentinels_() {
   return out;
 }
 
+/** Read the governor-controlled `ALLOW SENTINELS` switch at `Governors!E12`.
+ *  Returns true when Sentinel signatures may mint. Never throws — a lookup failure returns
+ *  the documented default rather than taking the whole mint pipeline down. */
+function readDonationMintAllowSentinels_() {
+  try {
+    var ss = SpreadsheetApp.openById(DONATION_MINT_GOVERNORS_SPREADSHEET_ID);
+    var ws = ss.getSheetByName(DONATION_MINT_GOVERNORS_SHEET_NAME);
+    if (!ws) return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+    var raw = String(
+      ws.getRange(DONATION_MINT_ALLOW_SENTINELS_CELL).getValue() || ''
+    ).trim().toUpperCase();
+    if (raw === 'TRUE') return true;
+    if (raw === 'FALSE') return false;
+    return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+  } catch (e) {
+    Logger.log('readDonationMintAllowSentinels_ lookup failed: ' + e.message);
+    return DONATION_MINT_ALLOW_SENTINELS_DEFAULT;
+  }
+}
+
 /** Resolve the signer's name from their RSA public signature, then decide whether they are an
  *  authorized operator. Authorization = **governor OR sentinel** (per Gary 2026-11-29: the mint
  *  gate must accept Sentinel signatures, not just Governors). Sentinels get governor-equivalent
@@ -300,11 +330,17 @@ function resolveDonationMintSigner_(publicSignature) {
   if (!signerName) return { isAuthorized: false, isGovernor: false, isSentinel: false, signerName: '' };
   var key = signerName.toLowerCase();
   var isGovernor = !!readDonationMintGovernors_()[key];
-  var isSentinel = !isGovernor && !!readDonationMintSentinels_()[key];
+  // A signer flagged `Is Sentinel` is only *eligible*; the governor-controlled
+  // ALLOW SENTINELS switch decides whether that eligibility is actually granted.
+  var isSentinelFlagged = !!readDonationMintSentinels_()[key];
+  var sentinelAllowed = readDonationMintAllowSentinels_();
+  var isSentinel = isSentinelFlagged && sentinelAllowed;
+  var isSentinelBlocked = isSentinelFlagged && !sentinelAllowed;
   return {
     isAuthorized: isGovernor || isSentinel,
     isGovernor: isGovernor,
     isSentinel: isSentinel,
+    isSentinelBlocked: isSentinelBlocked,
     signerName: signerName
   };
 }
@@ -378,11 +414,16 @@ function validateDonationMintEvent_(fields, fullMessage) {
 
   var gov = resolveDonationMintSigner_(submittedBy);
   if (!gov.isAuthorized) {
+    // Distinguish the two very different rejection causes. Collapsing them into one message
+    // is what hid the original bug: a Sentinel being denied looked identical to a stranger.
+    var rejectMessage = gov.isSentinelBlocked
+      ? 'Signer is a Sentinel but ALLOW SENTINELS is FALSE on the Governors tab (signer=' + (gov.signerName || '<unresolved>') + ')'
+      : 'Signer is neither a Governor nor a Sentinel (signer=' + (gov.signerName || '<unresolved>') + ')';
     return Object.assign({}, base, {
       ok: false,
-      status: 'REJECTED_NOT_AUTHORIZED',
+      status: gov.isSentinelBlocked ? 'REJECTED_SENTINELS_DISABLED' : 'REJECTED_NOT_AUTHORIZED',
       governor_name: gov.signerName,
-      error_message: 'Signer is neither a Governor nor a Sentinel (signer=' + (gov.signerName || '<unresolved>') + ')'
+      error_message: rejectMessage
     });
   }
 
