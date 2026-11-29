@@ -25,7 +25,7 @@ var SUBSCRIPTION_PRODUCTS = {
     name: 'Premium Dark Chocolate Bar — Single-Estate, Monthly Discovery',
     price: 10.00,        // $10 per bar
     weight: 1.76,         // 50g ≈ 1.76 oz
-    gtin: '00860010660256',
+    gtin: '00860010660263',
     currency: 'usd',
     minQty: 1,
     maxQty: 24,
