@@ -69,7 +69,7 @@ const EXPORTS = ['tplComputeLegs_','tplResolveSource_','tplWriteLegs_','appendTr
   'TPL_CUSTOMER_LIABILITY_LITERAL','TPL_TRANSFER_CURRENCY','TPL_MAIN_LEDGER_LEDGER_URLS',
   'tplResolvePlotFarmer_','tplPickPlotImage_','tplResolvePlotImage_','tplIsPlotStatusInvalid_',
   'TPL_PLOTS_TAB','TPL_PLOTS_FARMER_COL','TPL_LINKED_PLOT_ID_COL',
-  'tplResolveSunmintRowIndex_','TPL_SUNMINT_TXID_COL','TPL_SUNMINT_MESSAGE_ID_COL','TPL_SUNMINT_STATUS_COL',
+  'tplResolveSunmintRowIndex_','TPL_SUNMINT_TXID_COL','resolveManagedLedgerSpreadsheetUrl_','tplNormalizeLedgerUrl_','TPL_SHIPMENT_LEDGER_LISTING_TAB','TPL_SUNMINT_MESSAGE_ID_COL','TPL_SUNMINT_STATUS_COL',
   'isGovernorByName_','isSentinelByName_','isAuthorizedOperator_','TPL_GOVERNORS_TAB'];
 (0, eval)(src + "\n;Object.assign(globalThis, {" + EXPORTS.join(',') + "});");
 
@@ -383,6 +383,66 @@ t('neither key matches -> -1 (rejected, not guessed)', () => {
   eq(tplResolveSunmintRowIndex_(g, { sunmintTxid:'TX_X', sunmintMessageId:'mY' }).rowIndex, -1);
 });
 t('col V constant is 21 (column V)', () => { eq(TPL_SUNMINT_TXID_COL, 21); });
+
+// ---- managed-ledger URL resolution (2026-11-30) -----------------------------
+// Live rejects: every tree-planting link event died with
+//   "Could not resolve managed ledger"
+// because "Agroverse QR codes" stores the FULL landing page
+// (…/shipments/agl13/index.html) while "Shipment Ledger Listing" column L stores
+// a shorter form (…/agl13), and the resolver compared them with `===`.
+// These two cases are the REAL live URL pairs.
+function tplLedgerListing(rows) {
+  const hdr = new Array(28).fill('');
+  hdr[11] = 'Ledger URL';   // column L
+  hdr[27] = 'Resolved URL'; // column AB
+  const grid = [hdr];
+  rows.forEach(function (r) {
+    const row = new Array(28).fill('');
+    row[11] = r[0];
+    row[27] = r[1];
+    grid.push(row);
+  });
+  setMain('Shipment Ledger Listing', grid);
+}
+
+t('REGRESSION: …/shipments/agl13/index.html resolves via …/agl13 (the /index.html suffix)', () => {
+  reset();
+  tplLedgerListing([['https://agroverse.shop/agl13', 'https://docs.google.com/spreadsheets/d/1w3D0y9iPMu7kR9SuS6WNmIAym6FGUql9']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/agl13/index.html'),
+     'https://docs.google.com/spreadsheets/d/1w3D0y9iPMu7kR9SuS6WNmIAym6FGUql9');
+});
+
+t('REGRESSION: …/shipments/agl4 resolves via …/agl4 (the /shipments segment)', () => {
+  reset();
+  tplLedgerListing([['https://agroverse.shop/agl4', 'https://docs.google.com/spreadsheets/d/1Uo5p3nzWsD6HIw98tCiNYSBmSjXeGkdm']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/agl4'),
+     'https://docs.google.com/spreadsheets/d/1Uo5p3nzWsD6HIw98tCiNYSBmSjXeGkdm');
+});
+
+t('resolver: trailing slash, ?query, #fragment and case are all tolerated', () => {
+  reset();
+  tplLedgerListing([['https://Agroverse.shop/agl13/', 'RESOLVED_ID']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/AGL13/index.html?fbclid=1#top'), 'RESOLVED_ID');
+});
+
+t('resolver: a genuinely unknown ledger still returns empty (no guess)', () => {
+  reset();
+  tplLedgerListing([['https://agroverse.shop/agl13', 'RESOLVED_ID']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/agl999/index.html'), '');
+});
+
+t('resolver: matched row with blank column AB returns empty, not a wrong URL', () => {
+  reset();
+  tplLedgerListing([['https://agroverse.shop/agl13', '']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/agl13/index.html'), '');
+});
+
+t('resolver: agl4 does NOT accidentally match agl13 (no prefix bleed)', () => {
+  reset();
+  tplLedgerListing([['https://agroverse.shop/agl13', 'THIRTEEN']]);
+  eq(resolveManagedLedgerSpreadsheetUrl_('https://agroverse.shop/shipments/agl4'), '');
+});
+
 
 
 // ---- sentinel authorization (webhook doPost gate parity, 2026-11-30) ----------

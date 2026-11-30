@@ -215,6 +215,33 @@ function resolveContributorNameFromPublicSignature_(publicSignature) {
  * @param {string} ledgerUrl
  * @return {string} resolved spreadsheet URL, or '' if not found
  */
+/**
+ * Normalizes a shipment landing-page URL so ledger URLs compare reliably.
+ *
+ * The "Agroverse QR codes" tab stores the FULL landing page
+ * (e.g. https://agroverse.shop/shipments/agl13/index.html) while
+ * "Shipment Ledger Listing" column L stores a shorter form
+ * (e.g. https://agroverse.shop/agl13) — so an exact `===` between them can never
+ * match, and every tree-planting link event was rejected with
+ * "Could not resolve managed ledger". Normalization strips, in order:
+ *   - ?query and #fragment
+ *   - a trailing /index.html (or index.htm)
+ *   - a /shipments path segment
+ *   - trailing slashes
+ * and lowercases the result.
+ * @param {string} url
+ * @return {string}
+ */
+function tplNormalizeLedgerUrl_(url) {
+  let u = (url || '').toString().trim();
+  if (!u) return '';
+  u = u.replace(/[?#].*$/, '');
+  u = u.replace(/\/index\.html?$/i, '');
+  u = u.replace(/\/shipments(?=\/|$)/i, '');
+  u = u.replace(/\/+$/, '');
+  return u.toLowerCase();
+}
+
 function resolveManagedLedgerSpreadsheetUrl_(ledgerUrl) {
   if (!ledgerUrl) return '';
   try {
@@ -224,14 +251,22 @@ function resolveManagedLedgerSpreadsheetUrl_(ledgerUrl) {
     const lastRow = sheet.getLastRow();
     if (lastRow < 2) return '';
     const data = sheet.getRange(2, 1, lastRow - 1, 28).getValues(); // A..AB
-    const trimmedInput = ledgerUrl.trim();
+    const want = tplNormalizeLedgerUrl_(ledgerUrl);
+    if (!want) return '';
+    let matchedButUnresolved = false;
     for (let i = 0; i < data.length; i++) {
       const rowUrl = data[i][11] ? data[i][11].toString().trim() : ''; // Column L
-      if (rowUrl === trimmedInput) {
+      if (!rowUrl) continue;
+      if (tplNormalizeLedgerUrl_(rowUrl) === want) {
         const resolved = data[i][27] ? data[i][27].toString().trim() : ''; // Column AB
         if (resolved) return resolved;
+        matchedButUnresolved = true;
       }
     }
+    // Distinguish the two failure modes instead of returning '' silently for both.
+    Logger.log(matchedButUnresolved
+      ? 'resolveManagedLedgerSpreadsheetUrl_: matched "' + ledgerUrl + '" but column AB (Resolved URL) is blank'
+      : 'resolveManagedLedgerSpreadsheetUrl_: no Shipment Ledger Listing row for "' + ledgerUrl + '" (normalized "' + want + '")');
   } catch (e) {
     Logger.log('resolveManagedLedgerSpreadsheetUrl_ lookup failed: ' + e.message);
   }
