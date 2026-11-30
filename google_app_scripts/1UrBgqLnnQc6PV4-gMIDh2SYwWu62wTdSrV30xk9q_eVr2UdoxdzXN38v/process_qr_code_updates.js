@@ -45,6 +45,12 @@ const QR_CODE_COL = 0; // Column A (qr_code)
 const STATUS_COL_DEST = 3; // Column D (status)
 const EMAIL_COL_DEST = 11; // Column L (Owner Email)
 const MANAGER_COL_DEST = 20; // Column U (Manager Name)
+// Column AD (Tree Guardian Name) — the name printed on the SunMint "Certificate of Tree
+// Guardianship". Written ONLY from an explicit source document (the certificate), never
+// inferred from `Owner Email`. See populate_recipient_name.py's retired-2026-11-27 ruling:
+// one account email can cover several people, so an inferred name is a false record that
+// looks authoritative. Blank is a true statement; a plausible-but-wrong name is not.
+const GUARDIAN_NAME_COL_DEST = 29; // Column AD (Tree Guardian Name)
 const SOLD_DATE_COL_DEST = 26; // Column AA (Sold Date) — moved off column W (2026-08-20): live sheet col W is 'Review Email Sent Date' (review workflow), so the stamp must not land there. AA is a free column (grid max 28).
 const STRIPE_SESSION_COL_DEST = 25; // Column Z (Stripe Session ID)
 
@@ -65,7 +71,8 @@ const QR_UPDATE_TRACKING_HEADERS = [
   'Processed By',
   'Stripe Session ID',
   'Shipping Provider',
-  'Tracking Number'
+  'Tracking Number',
+  'Guardian Name Updated'
 ];
 
 /**
@@ -78,21 +85,23 @@ function ensureQrUpdateTrackingHeaders_(sheet) {
   const width = Math.max(lastCol, QR_UPDATE_TRACKING_HEADERS.length);
   const row1 = sheet.getRange(1, 1, 1, width).getValues()[0];
   const labels = row1.map((c) => (c || '').toString().trim());
-  const hasStripe = labels.some((h) => h === 'Stripe Session ID');
-  if (hasStripe) return;
-  // If row 1 is empty, write full header row; else append last 3 column titles after existing cells.
+  // If row 1 is empty, write the full header row.
   const allEmpty = labels.every((h) => !h);
   if (allEmpty && sheet.getLastRow() <= 1) {
     sheet.getRange(1, 1, 1, QR_UPDATE_TRACKING_HEADERS.length).setValues([QR_UPDATE_TRACKING_HEADERS]);
     sheet.getRange(1, 1, 1, QR_UPDATE_TRACKING_HEADERS.length).setFontWeight('bold');
     return;
   }
-  const stripeTitles = ['Stripe Session ID', 'Shipping Provider', 'Tracking Number'];
+  // Otherwise append only the canonical headers that are actually MISSING, in canonical order.
+  // This used to key off `Stripe Session ID` as a "headers already extended" sentinel, which meant
+  // any header added after Stripe (e.g. `Guardian Name Updated`) was never appended to a sheet that
+  // already had Stripe. Comparing against the full canonical list makes future additions self-healing.
+  const missing = QR_UPDATE_TRACKING_HEADERS.filter((h) => !labels.includes(h));
+  if (!missing.length) return;
   const appendAt = Math.max(lastCol + 1, 9);
   // getRange(row, column, numRows, numColumns) — 3rd/4th args are sizes, not end row/column.
-  const nc = stripeTitles.length;
-  sheet.getRange(1, appendAt, 1, nc).setValues([stripeTitles]);
-  sheet.getRange(1, appendAt, 1, nc).setFontWeight('bold');
+  sheet.getRange(1, appendAt, 1, missing.length).setValues([missing]);
+  sheet.getRange(1, appendAt, 1, missing.length).setFontWeight('bold');
 }
 
 /**
@@ -374,6 +383,13 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
           updatesMade = true;
         }
 
+        if (extracted.guardianName) {
+          // Update tree guardian name (Column AD, index 29)
+          destSheet.getRange(qrCodeRowIndex, GUARDIAN_NAME_COL_DEST + 1).setValue(extracted.guardianName);
+          Logger.log(`Row ${rowNumber}: Updated tree guardian name for QR code "${extracted.qrCode}" to "${extracted.guardianName}"`);
+          updatesMade = true;
+        }
+
         if (updatesMade) {
           // Record in tracking sheet (do NOT write column J of Telegram Chat Logs —
           // that column is owned by the TDG scoring script)
@@ -389,7 +405,8 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
             'QR Code Update Processor',
             extracted.stripeSessionId || '',
             extracted.shippingProvider || '',
-            extracted.trackingNumber || ''
+            extracted.trackingNumber || '',
+            extracted.guardianName || ''
           ];
           trackingSheet.appendRow(trackingRow);
           
@@ -438,6 +455,7 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
  * - Associated Member: <member> (optional)
  * - New Status: <status> (optional)
  * - New Email: <email> (optional)
+ * - Tree Guardian Name: <name> (optional — name printed on the SunMint certificate; goes to col AD)
  * - Stripe Session ID: <session or empty to unlink> (optional block — include all three lines below to apply)
  * - Shipping Provider: <text> (optional, same block)
  * - Tracking Number: <text> (optional, same block)
@@ -446,7 +464,7 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
  * --------
  * 
  * @param {string} message The message text from Telegram Chat Logs
- * @return {Object} Extracted information {qrCode, member, status, email, hasStripeUpdate, stripeSessionId, shippingProvider, trackingNumber}
+ * @return {Object} Extracted information {qrCode, member, status, email, guardianName, hasStripeUpdate, stripeSessionId, shippingProvider, trackingNumber}
  */
 function normalizeStripeUpdateField_(raw) {
   const v = (raw || '').toString().trim();
@@ -560,6 +578,7 @@ function extractQrCodeUpdateInfo(message) {
     member: null,
     status: null,
     email: null,
+    guardianName: null,
     hasStripeUpdate: false,
     stripeSessionId: null,
     shippingProvider: null,
@@ -579,6 +598,19 @@ function extractQrCodeUpdateInfo(message) {
     const memberMatch = message.match(/-\s+Associated Member:\s*([^\n]+)/i);
     if (memberMatch) {
       result.member = memberMatch[1].trim();
+    }
+
+    // Extract Tree Guardian Name (optional) -> Column AD.
+    // Distinct from Associated Member (col U) / Owner Email (col L): this is the human the
+    // SunMint certificate names as guardian of the tree linked to this bag.
+    const guardianMatch = message.match(/-\s+Tree Guardian Name:\s*([^\n]+)/i);
+    if (guardianMatch) {
+      const guardianValue = guardianMatch[1].trim();
+      // Treat the "-- No change --" placeholder / empty value as "not supplied" so the
+      // client can always emit the line without ever clearing an existing name.
+      if (guardianValue && !/^--\s*no change\s*--$/i.test(guardianValue)) {
+        result.guardianName = guardianValue;
+      }
     }
 
       // Extract New Status (optional)
