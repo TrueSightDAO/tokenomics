@@ -126,9 +126,13 @@ function isGovernorByName_(contributorName) {
     const sheet = spreadsheet.getSheetByName(TPL_GOVERNORS_TAB);
     if (!sheet) return false;
     const data = sheet.getDataRange().getValues();
+    // Trim the INPUT as well as the sheet value: names arrive from `Updated By` and
+    // signature text, which are user-supplied and may carry padding. Without this a
+    // padded-but-correct name fails auth with no diagnostic (2026-11-30).
+    const wanted = String(contributorName).trim().toLowerCase();
     for (let i = 0; i < data.length; i++) {
       const name = String(data[i][0] || '').trim();
-      if (name.toLowerCase() === String(contributorName).toLowerCase()) return true;
+      if (name.toLowerCase() === wanted) return true;
     }
   } catch (e) {
     Logger.log('isGovernorByName_ lookup failed: ' + e.message);
@@ -151,9 +155,10 @@ function isSentinelByName_(contributorName) {
     const sheet = spreadsheet.getSheetByName('Contributors contact information');
     if (!sheet) return false;
     const data = sheet.getDataRange().getValues();
+    const wanted = String(contributorName).trim().toLowerCase();
     for (let i = 0; i < data.length; i++) {
       const name = String(data[i][0] || '').trim();
-      if (name.toLowerCase() === String(contributorName).toLowerCase()) {
+      if (name.toLowerCase() === wanted) {
         const flag = String(data[i][22] || '').trim().toUpperCase(); // Column W
         return flag === 'TRUE';
       }
@@ -191,7 +196,9 @@ function resolveContributorNameFromPublicSignature_(publicSignature) {
     if (lastRow < 2) return '';
     const data = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
     for (let i = 0; i < data.length; i++) {
-      if (data[i][4] === publicSignature) return data[i][0] || '';
+      // Compare trimmed: a signature pasted into a message often carries trailing
+      // newline/whitespace, which previously made a valid signer unresolvable.
+      if (String(data[i][4] || '').trim() === String(publicSignature).trim()) return data[i][0] || '';
     }
   } catch (e) {
     Logger.log('resolveContributorNameFromPublicSignature_ lookup failed: ' + e.message);
@@ -1121,13 +1128,21 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // Validate the signer is a governor before ingesting (same enforcement as the processor).
+    // Validate the signer is an AUTHORIZED OPERATOR (governor OR sentinel) before ingesting.
+    // Two defects fixed here (2026-11-30):
+    //  1. This gate called isGovernorByName_ only, while the processor below authorizes via
+    //     isAuthorizedOperator_ (governor OR sentinel). A sentinel such as "Sophia Truesight"
+    //     submitting a [TREE PLANTING LINK EVENT] was rejected here with "signer is not a governor"
+    //     even though the processor would have accepted it. Both halves must agree.
+    //  2. The signature was only consulted when `Updated By` was EMPTY, so a self-asserted
+    //     `Updated By: <governor name>` granted authorization with no valid signature at all.
+    //     The signed attribution is now tried FIRST; `Updated By` is only a fallback.
     var parsed = extractTreePlantingLinkInfo_(message);
-    var contributorName = parsed.updatedBy ||
-      resolveContributorNameFromPublicSignature_(parsed.publicSignature);
-    if (!isGovernorByName_(contributorName)) {
+    var signerFromSignature = resolveContributorNameFromPublicSignature_(parsed.publicSignature);
+    var contributorName = signerFromSignature || parsed.updatedBy;
+    if (!contributorName || !isAuthorizedOperator_(contributorName)) {
       return ContentService.createTextOutput(JSON.stringify({
-        status: 'error', reason: 'signer is not a governor', contributor: contributorName
+        status: 'error', reason: 'signer is not an authorized operator', contributor: contributorName
       })).setMimeType(ContentService.MimeType.JSON);
     }
 

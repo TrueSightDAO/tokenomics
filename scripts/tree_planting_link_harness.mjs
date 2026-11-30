@@ -54,6 +54,11 @@ globalThis.Sheet = {};
 
 // The link handler reuses process_qr_code_updates.js's SOURCE_SHEET_URL (shared GAS scope); expose it.
 globalThis.SOURCE_SHEET_URL = SOURCE_URL;
+// DESTINATION_SHEET_URL is a project-level global defined in process_qr_code_updates.js,
+// which this harness does not load. Without it every lookup calls openByUrl(undefined),
+// throws, and is swallowed by the helper's try/catch — silently returning false.
+// That is why the governor/sentinel/signature lookups were never actually exercised.
+globalThis.DESTINATION_SHEET_URL = MAIN_URL;
 // UrlFetchApp stub for the plot-media fetch (PR6) - overridden per-test via setMediaJson/.
 let __mediaResp = { code: 200, text: JSON.stringify({ plots: {} }) };
 globalThis.UrlFetchApp = { fetch(){ return { getResponseCode(){ return __mediaResp.code; }, getContentText(){ return __mediaResp.text; } }; } };
@@ -64,7 +69,8 @@ const EXPORTS = ['tplComputeLegs_','tplResolveSource_','tplWriteLegs_','appendTr
   'TPL_CUSTOMER_LIABILITY_LITERAL','TPL_TRANSFER_CURRENCY','TPL_MAIN_LEDGER_LEDGER_URLS',
   'tplResolvePlotFarmer_','tplPickPlotImage_','tplResolvePlotImage_','tplIsPlotStatusInvalid_',
   'TPL_PLOTS_TAB','TPL_PLOTS_FARMER_COL','TPL_LINKED_PLOT_ID_COL',
-  'tplResolveSunmintRowIndex_','TPL_SUNMINT_TXID_COL','TPL_SUNMINT_MESSAGE_ID_COL','TPL_SUNMINT_STATUS_COL'];
+  'tplResolveSunmintRowIndex_','TPL_SUNMINT_TXID_COL','TPL_SUNMINT_MESSAGE_ID_COL','TPL_SUNMINT_STATUS_COL',
+  'isGovernorByName_','isSentinelByName_','isAuthorizedOperator_','TPL_GOVERNORS_TAB'];
 (0, eval)(src + "\n;Object.assign(globalThis, {" + EXPORTS.join(',') + "});");
 
 const tplComputeLegs_ = globalThis.tplComputeLegs_;
@@ -80,6 +86,10 @@ const tplIsPlotStatusInvalid_ = globalThis.tplIsPlotStatusInvalid_;
 const TPL_PLOTS_FARMER_COL = globalThis.TPL_PLOTS_FARMER_COL;
 const TPL_LINKED_PLOT_ID_COL = globalThis.TPL_LINKED_PLOT_ID_COL;
 const tplResolveSunmintRowIndex_ = globalThis.tplResolveSunmintRowIndex_;
+const isGovernorByName_ = globalThis.isGovernorByName_;
+const isSentinelByName_ = globalThis.isSentinelByName_;
+const isAuthorizedOperator_ = globalThis.isAuthorizedOperator_;
+const TPL_GOVERNORS_TAB = globalThis.TPL_GOVERNORS_TAB;
 const TPL_SUNMINT_TXID_COL = globalThis.TPL_SUNMINT_TXID_COL;
 const TPL_SUNMINT_MESSAGE_ID_COL = globalThis.TPL_SUNMINT_MESSAGE_ID_COL;
 const TPL_SUNMINT_STATUS_COL = globalThis.TPL_SUNMINT_STATUS_COL;
@@ -374,5 +384,133 @@ t('neither key matches -> -1 (rejected, not guessed)', () => {
 });
 t('col V constant is 21 (column V)', () => { eq(TPL_SUNMINT_TXID_COL, 21); });
 
-console.log('\n' + pass + ' passed, ' + fail + ' failed');
-process.exit(fail ? 1 : 0);
+
+// ---- sentinel authorization (webhook doPost gate parity, 2026-11-30) ----------
+// Regression: doPost authorised via isGovernorByName_ only, so a SENTINEL submitting a
+// [TREE PLANTING LINK EVENT] was rejected ("signer is not a governor") while the
+// processor would have accepted it. Gate now uses isAuthorizedOperator_ (OR sentinel).
+
+// Build the main-ledger fixture with the layout the helpers actually read:
+//   "Governors"                       -> col A = governor name
+//   "Contributors contact information"-> col A = name, col W (idx 22) = "Is Sentinel"
+//   "Contributors Digital Signatures" -> col A = name, col E (idx 4)  = public signature
+function setMainFixture({ governors = [], contributors = [], signatures = [] }) {
+  reset();
+  mainSheets['Governors'] = makeSheet('Governors', governors.map(n => [n]));
+  mainSheets['Contributors contact information'] = makeSheet(
+    'Contributors contact information',
+    contributors.map(c => {
+      const row = new Array(23).fill('');  // must reach index 22 (col W)
+      row[0] = c.name;
+      row[22] = c.sentinel === undefined ? '' : String(c.sentinel).toUpperCase();
+      return row;
+    })
+  );
+  // resolveContributorNameFromPublicSignature_ reads getRange(2,1,...), i.e. it skips a
+  // HEADER row. Row 1 must therefore be a header, not data.
+  mainSheets['Contributors Digital Signatures'] = makeSheet(
+    'Contributors Digital Signatures',
+    [['Contributor Name', 'Date', 'Notes', 'Algo', 'Public Signature']].concat(
+      signatures.map(s => {
+        const row = new Array(5).fill('');   // must reach index 4 (col E)
+        row[0] = s.name;
+        row[4] = s.signature;
+        return row;
+      })
+    )
+  );
+}
+
+t('sentinel with Is Sentinel=TRUE is recognised', () => {
+  setMainFixture({ contributors: [{ name: 'Sophia Truesight', sentinel: true }] });
+  eq(globalThis.isSentinelByName_('Sophia Truesight'), true);
+});
+
+t('contributor present but Is Sentinel=FALSE is NOT a sentinel', () => {
+  setMainFixture({ contributors: [{ name: 'Gary Teh', sentinel: false }] });
+  eq(globalThis.isSentinelByName_('Gary Teh'), false);
+});
+
+t('blank Is Sentinel cell is NOT a sentinel (no truthy-default)', () => {
+  setMainFixture({ contributors: [{ name: 'Nobody Special', sentinel: undefined }] });
+  eq(globalThis.isSentinelByName_('Nobody Special'), false);
+});
+
+t('unknown name is NOT a sentinel', () => {
+  setMainFixture({ contributors: [{ name: 'Sophia Truesight', sentinel: true }] });
+  eq(globalThis.isSentinelByName_('Impostor'), false);
+});
+
+t('THE FIX: a sentinel who is NOT a governor is an authorized operator', () => {
+  setMainFixture({
+    governors: ['Gary Teh'],
+    contributors: [{ name: 'Sophia Truesight', sentinel: true }],
+  });
+  eq(globalThis.isGovernorByName_('Sophia Truesight'), false, 'sentinel must not be a governor');
+  eq(globalThis.isAuthorizedOperator_('Sophia Truesight'), true, 'but sentinel IS authorized');
+});
+
+t('a governor is an authorized operator', () => {
+  setMainFixture({ governors: ['Gary Teh'], contributors: [] });
+  eq(globalThis.isAuthorizedOperator_('Gary Teh'), true);
+});
+
+t('a plain contributor is NOT an authorized operator', () => {
+  setMainFixture({
+    governors: ['Gary Teh'],
+    contributors: [{ name: 'Random Person', sentinel: false }],
+  });
+  eq(globalThis.isAuthorizedOperator_('Random Person'), false);
+});
+
+t('sentinel lookup tolerates case and surrounding whitespace', () => {
+  setMainFixture({ contributors: [{ name: 'Sophia Truesight', sentinel: true }] });
+  eq(globalThis.isSentinelByName_('  sophia truesight  '), true);
+});
+
+t('signature resolves to its contributor name', () => {
+  setMainFixture({ signatures: [{ name: 'Sophia Truesight', signature: '-----BEGIN PUBLIC KEY-----AAA' }] });
+  eq(
+    globalThis.resolveContributorNameFromPublicSignature_('-----BEGIN PUBLIC KEY-----AAA'),
+    'Sophia Truesight'
+  );
+});
+
+t('a signature carrying surrounding whitespace still resolves', () => {
+  // Signatures get pasted into Telegram messages and carry trailing newlines.
+  setMainFixture({ signatures: [{ name: 'Sophia Truesight', signature: 'SIG-AAA' }] });
+  eq(
+    globalThis.resolveContributorNameFromPublicSignature_('  SIG-AAA\n'),
+    'Sophia Truesight'
+  );
+});
+
+t('duplicate signature resolves to the FIRST match (no ambiguity detection)', () => {
+  // Observed behaviour, pinned deliberately: resolution is first-match-wins. There is
+  // no ambiguity guard, so a duplicated public key silently authorizes as whichever
+  // contributor appears first. Not exercised in practice (keys are unique) but the
+  // behaviour is now recorded rather than assumed.
+  setMainFixture({
+    signatures: [
+      { name: 'Sophia Truesight', signature: 'DUP-SIG' },
+      { name: 'Someone Else', signature: 'DUP-SIG' },
+    ],
+  });
+  eq(globalThis.resolveContributorNameFromPublicSignature_('DUP-SIG'), 'Sophia Truesight');
+});
+
+t('SOURCE: webhook gate authorizes via isAuthorizedOperator_, not isGovernorByName_', () => {
+  // Guards against the exact regression: the doPost gate must not narrow back to
+  // governor-only. Checked at source level because doPost is not harness-exported.
+  const src = fs.readFileSync(process.argv[2], 'utf8');
+  const start = src.indexOf('function doPost');
+  eq(start > -1, true, 'doPost must exist');
+  const body = src.slice(start, start + 6000);
+  eq(body.indexOf('isAuthorizedOperator_(contributorName)') > -1, true,
+    'doPost gate must call isAuthorizedOperator_');
+  eq(/!\s*isGovernorByName_\(contributorName\)/.test(body), false,
+    'doPost gate must not gate on isGovernorByName_ alone');
+});
+
+console.log('\n' + (fail === 0 ? 'ALL PASS' : 'FAILURES: ' + fail) + ' (' + pass + ' passed)');
+process.exit(fail === 0 ? 0 : 1);
