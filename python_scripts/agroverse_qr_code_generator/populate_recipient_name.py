@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """RETIRED 2026-11-27 -- DO NOT RUN. This script no longer does anything.
 
-Governor decision: the `Recipient Name` (AD) column on the `Agroverse QR codes`
-tab is HAND-WRITTEN ONLY. It must never be populated by automation.
+Governor decision: the `Tree Guardian Name` (AD) column on the `Agroverse QR
+codes` tab is HAND-WRITTEN ONLY. It must never be populated by automation.
+
+(Header renamed from `Recipient Name` to `Tree Guardian Name` on the live sheet;
+`Tree Guardian Name` is the governor's preferred terminology and is what the
+header row now reads, at col index 29.)
 
 WHY THIS WAS RETIRED
 --------------------
@@ -42,9 +46,21 @@ If no certificate (or equivalent explicit naming) exists, LEAVE THE CELL BLANK.
 A blank means "no named recipient on record", which is a true statement. A
 plausible-but-wrong name is a false record that looks authoritative.
 
-The write path for future certificates lives in
-`process_qr_code_updates.js` (`[QR CODE UPDATE EVENT]` + `Recipient Name:`),
-which records the name at issue time from the source document.
+GUARDIAN NAME -- THERE IS NO AUTOMATED WRITE PATH
+-------------------------------------------------
+An earlier revision of this docstring claimed the write path lived in
+`process_qr_code_updates.js` via a `[QR CODE UPDATE EVENT]` carrying a
+`Recipient Name:` line. **That path does not exist.** Verified 2026-11-30
+against canonical `tokenomics/main`: that script has no `Recipient`, no
+`Recipient Name`, and no col-AD handling at all -- its only name field is
+`Associated Member` -> col U. Grepping for a `Recipient Name:` parser key
+therefore finds nothing, which reads as a stale checkout rather than an
+absent feature, and cost real diagnostic time.
+
+So col AD is written BY HAND, by a human or an agent holding the source
+document, reading the name off the certificate. That is the whole procedure:
+`Agroverse QR codes` col AD <- the name printed on the corresponding SunMint
+certificate. There is nothing to invoke and nothing to run.
 
 HISTORY
 -------
@@ -57,16 +73,17 @@ import sys
 RETIRED_MESSAGE = """
 populate_recipient_name.py is RETIRED -- it does nothing and will not write.
 
-The `Recipient Name` (AD) column on `Agroverse QR codes` is HAND-WRITTEN ONLY,
-by governor decision (2026-11-27). Names may only come from a document that
-explicitly names the recipient (the SunMint certificate). Deriving them from
-`Owner Email` is not permitted: one account email can cover several people, and
-the inferred name contradicts the certificate in at least three known cases.
+The `Tree Guardian Name` (AD) column on `Agroverse QR codes` is HAND-WRITTEN
+ONLY, by governor decision (2026-11-27). Names may only come from a document
+that explicitly names the recipient (the SunMint certificate). Deriving them
+from `Owner Email` is not permitted: one account email can cover several
+people, and the inferred name contradicts the certificate in at least three
+known cases.
 
-If you need to record a recipient name, either:
-  * edit column AD by hand, or
-  * submit a [QR CODE UPDATE EVENT] carrying a `Recipient Name:` line, which
-    process_qr_code_updates.js records at issue time.
+There is NO automated write path for col AD -- do not go looking for one.
+`process_qr_code_updates.js` has no col-AD handling (verified 2026-11-30).
+To record a name, write the cell directly, reading the name off the SunMint
+certificate that names that QR.
 
 Leaving the cell blank is CORRECT when no certificate names a recipient.
 """
