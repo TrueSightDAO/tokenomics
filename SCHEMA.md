@@ -4,6 +4,15 @@
 > 
 > This document provides a consolidated reference for all Google Sheets used across TrueSight DAO's Google Apps Scripts. Use this as a central schema reference when making code changes.
 
+## 📝 Recent Changes (2026-12-01)
+
+### Content-marketing spreadsheet documented + post-engagement tracking
+
+- **New section:** [Content Marketing Spreadsheets](#-content-marketing-spreadsheets) — the workbook `20250924 - Instagram Content Marketing Schedule` (`1ghZXeMqFq97Vl6yLKrtDmMQdQkd-4EN5yQs34NA_sBQ`), all 15 tabs, with full column tables for `Published Content Index`, `TikTok Video Metrics`, `TikTok Content Schedule`, `TikTok Orders`. Previously this workbook was **entirely undocumented** here.
+- **New tool:** `app/tools/social_post_tracker.py` (PR truesight_autopilot#736). Given a post URL it canonicalises it to a stable key (e.g. `tiktok_7714327138945551629`), scrapes live engagement where the platform allows it, and writes by **column name** — never fixed offset — into `Published Content Index` and `TikTok Video Metrics`.
+- **New tab columns in use:** `Published Content Index` **O** (`views`) and **P** (`metrics_snapshot_date`) now carry live counts. `TikTok Video Metrics` D–H are populated from the TikTok SSR blob.
+- **Two invariants worth knowing:** `views` is **never** written as `0` for a failed read (blank = unknown), and `TikTok Video Metrics` is append-only so multiple rows per `primary_key` are a legitimate time series, not duplicates.
+
 ## 📝 Recent Changes (2026-09-22)
 
 ### **Ledger history** — column **P** (`Scoring Hash Key`) + idempotent transfers
@@ -277,6 +286,120 @@ Canonical layout for **`QR Code Sales`** (workbook `1qbZZ…`, `gid=1003674539`)
 **Additional Spreadsheets**
 - [Grok Scored Contributions](#3-grok-scored-contributions-origin)
 - [Holistic wellness Hit List (field agent pipeline)](#4-holistic-wellness-hit-list-stores-nearby--pipeline)
+
+---
+
+## 📅 Content Marketing Spreadsheets
+
+### 3. TrueSight DAO Content Marketing Spreadsheet
+**Spreadsheet ID:** `1ghZXeMqFq97Vl6yLKrtDmMQdQkd-4EN5yQs34NA_sBQ`
+
+**Title:** `20250924 - Instagram Content Marketing Schedule`
+
+**Purpose:** Forward content calendar, published-post ledger, and per-platform engagement metrics for Agroverse / TrueSight DAO marketing.
+
+> **Access note:** this workbook is **not** readable by the default service account. The autopilot reads and writes it via the `social_post_tracker` credential path (`app/tools/google_creds.py` → `resolve_credentials_path`).
+
+**Tabs (15, live grid dims and observed header-cell counts):**
+
+| Tab | Rows | Cols | Header cells |
+|-----|------|------|--------------|
+| `Instagram Content Schedule` | 931 | 27 | 14 |
+| `Instagram Content Schedule SNAPSHOT 2026-11-28` | 1000 | 26 | 14 |
+| `Agroverse Blog Content Schedule` | 1050 | 26 | 17 |
+| `TrueSight Blog Content Schedule` | 1040 | 26 | 18 |
+| `Linkedin Content Schedule` | 1000 | 26 | **0** |
+| `Email Newsletter` | 1000 | 26 | 16 |
+| `Feedback on Content` | 1000 | 26 | 4 |
+| `Hashtag suggestions` | 1009 | 26 | 4 |
+| `Sample target profiles` | 998 | 26 | 2 |
+| `Configuration` | 1029 | 27 | 2 |
+| `Published Content Index` | 503 | 18 | **16** |
+| `F5 Content Schedule` | 200 | 15 | 15 |
+| `TikTok Content Schedule` | 600 | 20 | 20 |
+| `TikTok Video Metrics` | 602 | 20 | **14** |
+| `TikTok Orders` | 600 | 20 | 10 |
+
+**⚠️ Column-count mismatches.** `Published Content Index` declares **16** headers in an **18**-column grid, and `TikTok Video Metrics` declares **14** in a **20**-column grid. Never write by fixed column offset on these tabs — resolve the column index **by header name** first.
+
+**⚠️ `Linkedin Content Schedule` has no header row.** It is 26 columns wide with `A1:Z1` empty. Do not assume a schema for it; inspect before writing.
+
+`Instagram Content Schedule SNAPSHOT 2026-11-28` is a point-in-time copy, **not** the live tab. Write to `Instagram Content Schedule`.
+
+---
+
+#### Sheet: `Published Content Index`
+**Purpose:** Cross-platform ledger of every actually-published post (one row per post per platform). This is the canonical "did we ship it and did it perform" record.
+
+**Header Row:** 1 · **16 headers**
+
+| Column | Name | Type | Description |
+|--------|------|------|-------------|
+| A | `publish_date` | String | `YYYY-MM-DD` |
+| B | `platform` | String | `Instagram`, `TikTok`, `LinkedIn`, `Blog`, … |
+| C | `content_type` | String | e.g. `reel`, `Reel`, `article` |
+| D | `url` | String | Canonical post URL |
+| E | `status` | String | e.g. `PUBLISHED` |
+| F | `title_topic` | String | Short topic label |
+| G | `caption` | String | Full posted caption text, verbatim |
+| H | `hashtags` | String | Space-separated, as posted |
+| I | `duration_secs` | String | Video duration (blank where unverified) |
+| J | `resolution` | String | e.g. `1080x1920` |
+| K | `master_asset` | String | Master filename(s) and sizes |
+| L | `da_record` | String | Source archive location |
+| M | `collection` | String | Content collection grouping |
+| N | `notes` | String | Provenance: who posted, what was verified vs unverified |
+| O | `views` | String | Latest view count. **`scraped` (TikTok) or governor-supplied (Instagram); blank means unknown, never `0`** |
+| P | `metrics_snapshot_date` | String | Date the `views` value was captured |
+
+**`views` provenance rule:** a blank cell means *not measured*. It is never written as `0`, because a failed scrape and a genuine zero-view reading are different facts. Per-snapshot counts with their `source` live in `TikTok Video Metrics`.
+
+---
+
+#### Sheet: `TikTok Video Metrics`
+**Purpose:** Append-only **time series** of TikTok engagement snapshots. Multiple rows per video are correct and expected — one per measurement, not one per video. Do not dedupe on `primary_key` alone.
+
+**Header Row:** 1 · **14 headers** (in a 20-column grid)
+
+| Column | Name | Type | Description |
+|--------|------|------|-------------|
+| A | `snapshot_date` | String | `YYYY-MM-DD` of this measurement |
+| B | `primary_key` | String | Canonical id, e.g. `tiktok_7714327138945551629` |
+| C | `video_url` | String | Canonical video URL |
+| D | `views` | String | `playCount` at snapshot time |
+| E | `likes` | String | `diggCount` |
+| F | `comments` | String | `commentCount` |
+| G | `shares` | String | `shareCount` |
+| H | `saves` | String | `collectCount` |
+| I | `avg_watch_secs` | String | Not exposed unauthenticated — governor-supplied |
+| J | `followers_gained` | String | Governor-supplied |
+| K | `profile_visits` | String | Governor-supplied |
+| L | `product_clicks` | String | Governor-supplied |
+| M | `shop_orders_attributed` | String | Governor-supplied |
+| N | `notes` | String | How the snapshot was obtained |
+
+**Measurement vs. identity:** identity is `primary_key` (from the canonical URL); measurement is the row itself. A single post legitimately accumulates many rows over time.
+
+**Automation status:** columns D–H **are** readable from TikTok's public SSR rehydration blob, unauthenticated, no API key — see `app/tools/social_post_tracker.py` (`scrape_tiktok`). Columns I–M require the TikTok Shop/creator API or manual entry.
+
+---
+
+#### Sheet: `TikTok Content Schedule`
+**Purpose:** Forward plan of TikTok posts (20 headers). Empty as of 2026-12-01 — ad-hoc posts are recorded in `Published Content Index` instead.
+
+#### Sheet: `TikTok Orders`
+**Purpose:** Attribution of shop orders to posts (10 headers). Empty as of 2026-12-01.
+
+---
+
+#### Platform measurement capability
+
+| Platform | Auto-readable? | Method |
+|----------|----------------|--------|
+| **TikTok** | ✅ Yes | Public page SSR rehydration blob (`__UNIVERSAL_DATA_FOR_REHYDRATION__`) — `playCount`, `diggCount`, `commentCount`, `shareCount`, `collectCount`, `createTime`, `duration` |
+| **Instagram** | ❌ No | Login-walled; `web_extract` returns the login screen. Views must be governor-supplied |
+
+**Tool:** `python -m app.tools.social_post_tracker {scrape,record}` — `scrape` is read-only; `record` writes and defaults to `dry_run=True`.
 
 ---
 
