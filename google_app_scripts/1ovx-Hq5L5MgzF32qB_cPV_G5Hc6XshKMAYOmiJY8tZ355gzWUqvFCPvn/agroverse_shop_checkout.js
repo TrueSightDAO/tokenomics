@@ -1800,7 +1800,7 @@ function saveOrderToSheet(session, environment) {
       '' // Tracking Number (Column N - empty initially, to be filled by admin)
     ];
 
-    sheet.appendRow(row);
+    appendOrderRow_(sheet, row);
     Logger.log('Order saved: ' + session.id);
     Logger.log('  Shipping Address: ' + (shippingAddressFormatted || 'N/A'));
     Logger.log('  Shipping Cost: $' + shippingCost.toFixed(2));
@@ -1878,6 +1878,61 @@ function sendOrderNotificationEmail(session, customerName, customerEmail, itemsP
 var GCR_LEDGER_SPREADSHEET_ID = '1GE7PUq-UT6x2rBN-Q2ksogbWpgyuh2SaxJyG_uEK6PU';
 var GCR_QR_SHEET_NAME = 'Agroverse QR codes';
 var GCR_SKUS_SHEET_NAME = 'Agroverse SKUs';
+
+/**
+ * Find the last row of the order table by scanning ONLY column A (Timestamp)
+ * from row 2 down to the grid's max row.
+ *
+ * `Sheet.getLastRow()` is NOT usable here: it returns the last row containing
+ * any non-empty cell ANYWHERE in the grid, so one stray value far down the
+ * sheet makes every subsequent append land hundreds of rows below the real
+ * data, leaving a silent gap in the audit trail. Scanning column A only is
+ * immune to that.
+ *
+ * @param {Sheet} sheet
+ * @return {number} last row containing a timestamp (1 = header only)
+ */
+function findLastDataRow_(sheet) {
+  var maxRows = sheet.getMaxRows();
+  if (maxRows < 2) return 1;
+  var values = sheet.getRange(2, 1, maxRows - 1, 1).getValues();
+  for (var i = values.length - 1; i >= 0; i--) {
+    if (String(values[i][0]).trim() !== '') {
+      return i + 2; // +2: array is 0-based and starts at data row 2
+    }
+  }
+  return 1; // header only
+}
+
+/**
+ * Row-safe append: writes at (true last data row + 1) using explicit
+ * coordinates instead of `appendRow()`.
+ *
+ * Also grows the grid first when the target row/column count would exceed it,
+ * so a full grid produces a new row rather than throwing
+ * "range exceeds grid limits" and losing the order.
+ *
+ * @param {Sheet} sheet
+ * @param {Array} row values, columns A..
+ * @return {number} the row the data was written to
+ */
+function appendOrderRow_(sheet, row) {
+  var values = row.slice();
+  var targetRow = findLastDataRow_(sheet) + 1;
+
+  var maxRows = sheet.getMaxRows();
+  if (targetRow > maxRows) {
+    sheet.insertRowsAfter(maxRows, targetRow - maxRows);
+  }
+  var maxCols = sheet.getMaxColumns();
+  if (values.length > maxCols) {
+    sheet.insertColumnsAfter(maxCols, values.length - maxCols);
+  }
+
+  if (values.length < 1) values = [''];
+  sheet.getRange(targetRow, 1, 1, values.length).setValues([values]);
+  return targetRow;
+}
 
 function normalizeGcrCountryCode(countryRaw) {
   if (!countryRaw || String(countryRaw).trim() === '') {
@@ -3080,7 +3135,7 @@ function saveSubscriptionPaymentToSheet(invoice, subscription, originalSessionId
       row.push('');
     }
 
-    sheet.appendRow(row);
+    appendOrderRow_(sheet, row);
     Logger.log('Subscription renewal saved: invoice ' + invoice.id + ' for ' + customerName + ' $' + totalAmount.toFixed(2));
 
     // Send notification email to admin (non-critical - order is already saved)
@@ -4490,7 +4545,7 @@ function saveEtsyOrderToSheet_(receipt, sheet) {
       'Etsy'                                  // O: Channel
     ];
 
-    sheet.appendRow(row);
+    appendOrderRow_(sheet, row);
     Logger.log('Etsy order saved: ' + receiptId);
 
     // ── Send email notification ──
