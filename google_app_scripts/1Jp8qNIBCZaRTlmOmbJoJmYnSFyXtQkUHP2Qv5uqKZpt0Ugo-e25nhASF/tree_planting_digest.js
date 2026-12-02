@@ -57,6 +57,99 @@ function treeDigestTimemark_(photoUrl) {
   return s.split('/').pop() || '';
 }
 
+/** Bare filename of a photo URL (used as the content-hash cache key). */
+function treeDigestPhotoFile_(photoUrl) {
+  const s = String(photoUrl || '').split('?')[0].split('#')[0];
+  return s.split('/').pop() || '';
+}
+
+/**
+ * CONTENT identity for a photo, used to collapse re-uploads.
+ *
+ * The 14-digit code in the filename is a SUBMISSION timestamp, not file
+ * identity: re-uploading the same bytes with the Timemark app produces a new
+ * code (observed 2026-10 -- Edgar_20261015021935_103 is byte-identical to
+ * Edgar_20261014095620_481, filed 17h apart as two different trees). Nor can we
+ * key on the _MIIBIjANBgkqhkiG9w0B suffix: it is a constant RSA-key prefix
+ * shared by EVERY image, so it groups the whole batch into one. The only sound
+ * identity is the file's own MD5.
+ *
+ * Falls back to the legacy timemark code, then to a per-row key, so behaviour
+ * without hashes is exactly what it was before.
+ */
+function treeDigestCaptureKey_(photoUrl, sheetRow, md5Map) {
+  const file = treeDigestPhotoFile_(photoUrl);
+  const md5 = (file && md5Map) ? md5Map[file] : null;
+  if (md5) return md5;                 // content identity wins
+  const mark = treeDigestTimemark_(photoUrl);
+  if (mark) return mark;
+  return 'sheetRow-' + sheetRow;       // unverifiable -> stays its own capture
+}
+
+/** Legacy (pre-content-hash) key, kept so the digest can report how many rows
+ *  the content check newly collapsed. */
+function treeDigestLegacyKey_(photoUrl, sheetRow) {
+  return treeDigestTimemark_(photoUrl) || ('sheetRow-' + sheetRow);
+}
+
+/**
+ * MD5 of each distinct photo, keyed by filename. Hashes are cached in Script
+ * Properties so a file is downloaded and hashed ONCE ever. Files larger than
+ * Utilities.computeDigest's 5 MB limit are skipped (left unhashed), which is
+ * safe: they simply fall back to the legacy key.
+ */
+const TREE_DIGEST_MD5_CACHE_PREFIX = 'TREE_DIGEST_MD5_';
+const TREE_DIGEST_MD5_MAX_BYTES = 5 * 1024 * 1024;
+const TREE_DIGEST_MD5_CHUNK = 10;
+
+function treeDigestContentMd5s_(photoUrls) {
+  const byName = {};
+  const need = [];
+  let props;
+  try {
+    props = PropertiesService.getScriptProperties();
+  } catch (e) {
+    return byName;                     // no properties service -> no hashing
+  }
+  (photoUrls || []).forEach(function (u) {
+    const name = treeDigestPhotoFile_(u);
+    if (!name || byName[name] !== undefined) return;
+    byName[name] = null;
+    let cached = null;
+    try { cached = props.getProperty(TREE_DIGEST_MD5_CACHE_PREFIX + name); } catch (e) { cached = null; }
+    if (cached) byName[name] = cached;
+    // /tree/main/ serves an HTML page; /raw/main/ serves the actual bytes.
+    else need.push({ name: name, url: String(u).replace('/tree/main/', '/raw/main/') });
+  });
+
+  for (let i = 0; i < need.length; i += TREE_DIGEST_MD5_CHUNK) {
+    const chunk = need.slice(i, i + TREE_DIGEST_MD5_CHUNK);
+    let resps;
+    try {
+      resps = UrlFetchApp.fetchAll(chunk.map(function (x) {
+        return { url: x.url, muteHttpExceptions: true };
+      }));
+    } catch (e) {
+      continue;                        // network/host unavailable -> legacy keys
+    }
+    resps.forEach(function (resp, j) {
+      try {
+        if (resp.getResponseCode() !== 200) return;
+        const bytes = resp.getBlob().getBytes();
+        if (bytes.length > TREE_DIGEST_MD5_MAX_BYTES) return;
+        const hex = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bytes)
+          .map(function (b) { return ('0' + (b & 0xFF).toString(16)).slice(-2); })
+          .join('');
+        byName[chunk[j].name] = hex;
+        try { props.setProperty(TREE_DIGEST_MD5_CACHE_PREFIX + chunk[j].name, hex); } catch (e) {}
+      } catch (e) {
+        // unreadable/unsupported -> leave null
+      }
+    });
+  }
+  return byName;
+}
+
 function treeDigestRecipients_() {
   const raw = PropertiesService.getScriptProperties().getProperty(TREE_DIGEST_RECIPIENTS_PROPERTY);
   const list = String(raw || TREE_DIGEST_DEFAULT_RECIPIENTS)
@@ -101,8 +194,10 @@ function treeDigestScan_(fromDate, toDate) {
 }
 
 /** Roll scanned rows up into raw counts + capture-level (deduplicated) counts. */
-function treeDigestSummarize_(rows) {
+function treeDigestSummarize_(rows, opts) {
+  const md5Map = (opts && opts.md5Map) || null;
   const byCapture = {};
+  const legacyKeys = {};
   const species = {};
   let noCoords = 0, statusNew = 0, linked = 0;
   let photoMissing = 0;
@@ -113,9 +208,11 @@ function treeDigestSummarize_(rows) {
     // tree), but it is tallied separately so "Distinct trees" is never
     // silently propped up by unverifiable rows.
     if (!mark) photoMissing += 1;
-    const key = mark || ('sheetRow-' + r.sheetRow);
-    if (!byCapture[key]) byCapture[key] = { species: r.species || 'Unknown', count: 0, first: r };
+    legacyKeys[treeDigestLegacyKey_(r.photoUrl, r.sheetRow)] = true;
+    const key = treeDigestCaptureKey_(r.photoUrl, r.sheetRow, md5Map);
+    if (!byCapture[key]) byCapture[key] = { species: r.species || 'Unknown', count: 0, first: r, sheetRows: [] };
     byCapture[key].count += 1;
+    byCapture[key].sheetRows.push(r.sheetRow);
     const sp = r.species || 'Unknown';
     species[sp] = (species[sp] || 0) + 1;
     if (!r.latitude || !r.longitude) noCoords += 1;
@@ -123,10 +220,14 @@ function treeDigestSummarize_(rows) {
     if (r.status === 'LINKED' || r.status === 'ASSIGNED_TO_TREE') linked += 1;
   });
   const captures = Object.keys(byCapture);
+  const legacyDistinct = Object.keys(legacyKeys).length;
   return {
     rawRows: rows.length,
     distinctCaptures: captures.length,
     duplicateRows: rows.length - captures.length,
+    // Rows that looked distinct on filename but are the same bytes: the
+    // re-upload case a timemark-code key cannot see.
+    contentDuplicateRows: legacyDistinct - captures.length,
     noCoords: noCoords,
     photoMissing: photoMissing,
     statusNew: statusNew,
@@ -147,6 +248,10 @@ function treeDigestRenderBody_(summary, fromDate, toDate, sheetLink) {
   L.push('  Distinct trees       : ' + summary.distinctCaptures);
   L.push('  Duplicate re-ingests : ' + summary.duplicateRows +
          (summary.rawRows ? '  (' + Math.round(100 * summary.duplicateRows / summary.rawRows) + '% of rows)' : ''));
+  if (summary.contentDuplicateRows > 0) {
+    L.push('  Re-uploads (same file): ' + summary.contentDuplicateRows +
+           '  found by MD5 -- same bytes under a new filename/timemark, NOT a new tree');
+  }
   L.push('  Missing coordinates  : ' + summary.noCoords);
   if (summary.photoMissing) {
     L.push('  Rows w/o photo id    : ' + summary.photoMissing +
@@ -167,6 +272,7 @@ function treeDigestRenderBody_(summary, fromDate, toDate, sheetLink) {
     const flags = [];
     if (!r.latitude || !r.longitude) flags.push('NO GPS');
     if (c.count > 1) flags.push('x' + c.count);
+    if (c.sheetRows && c.sheetRows.length > 1) flags.push('rows ' + c.sheetRows.join('+'));
     if (r.plotId) flags.push('plot ' + r.plotId);
     L.push('  ' + k + '  ' + (c.species || 'Unknown') +
            '  row ' + r.sheetRow +
@@ -215,7 +321,18 @@ function sendDailyTreePlantingDigest(opts) {
     return { status: 'error', message: 'tab "' + sunMintTabName + '" not found', sent: false };
   }
 
-  const summary = treeDigestSummarize_(scan.rows);
+  // Content-hash the batch so re-uploaded bytes collapse to one tree. Any
+  // failure (no network, no PropertiesService, oversized file) degrades to the
+  // legacy timemark-code key rather than aborting the digest.
+  let md5Map = null;
+  if (options.useContentHash !== false) {
+    try {
+      md5Map = treeDigestContentMd5s_(scan.rows.map(function (r) { return r.photoUrl; }));
+    } catch (e) {
+      md5Map = null;
+    }
+  }
+  const summary = treeDigestSummarize_(scan.rows, { md5Map: md5Map });
   const recipients = treeDigestRecipients_();
   const sheetLink = 'https://docs.google.com/spreadsheets/d/' + creds.SHEET_ID + '/edit';
 
@@ -254,6 +371,7 @@ function sendDailyTreePlantingDigest(opts) {
     rawRows: summary.rawRows,
     distinctCaptures: summary.distinctCaptures,
     duplicateRows: summary.duplicateRows,
+    contentDuplicateRows: summary.contentDuplicateRows,
     noCoords: summary.noCoords,
     photoMissing: summary.photoMissing,
     statusNew: summary.statusNew,
