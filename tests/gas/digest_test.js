@@ -153,5 +153,111 @@ console.log('\n-- live run with rows: sends once, advances watermark --');
   ok(seen[1] === '20261109', 'window ends today', seen);
 }
 
+
+console.log('\n-- CONTENT-HASH dedup: re-uploads collapse (the _103/_481 defect) --');
+{
+  const c = makeCtx();
+  // REAL CASE 2026-10: same bytes, two different 14-digit codes, 17h apart.
+  const rows = [
+    { sheetRow: 986, photoUrl: 'u/20261014065615_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '-3.522716', longitude: '-51.574659', status: 'NEW', species: 'Cacao - Forestero' },
+    { sheetRow: 988, photoUrl: 'u/20261014231932_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '-3.522716', longitude: '-51.574659', status: 'NEW', species: 'Cacao - Forestero' },
+    { sheetRow: 987, photoUrl: 'u/20261014065633_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '-3.522644', longitude: '-51.574717', status: 'NEW', species: 'Cacao - Criolla' },
+    { sheetRow: 989, photoUrl: 'u/20261014231944_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '-3.522644', longitude: '-51.574717', status: 'NEW', species: 'Cacao - Criolla' }
+  ];
+  const md5Map = {
+    '20261014065615_MIIBIjANBgkqhkiG9w0B.jpg': '9776498fd5ab6d01cfe2d74035dd70c1',
+    '20261014231932_MIIBIjANBgkqhkiG9w0B.jpg': '9776498fd5ab6d01cfe2d74035dd70c1',
+    '20261014065633_MIIBIjANBgkqhkiG9w0B.jpg': '3513ceaf88cfda5ac3d67d3be863b396',
+    '20261014231944_MIIBIjANBgkqhkiG9w0B.jpg': '3513ceaf88cfda5ac3d67d3be863b396'
+  };
+  const s = c.treeDigestSummarize_(rows, { md5Map: md5Map });
+  ok(s.rawRows === 4, 'rawRows = 4 submissions', s.rawRows);
+  ok(s.distinctCaptures === 2, 'FIX: 4 re-uploads of 2 files collapse to 2 trees', s.distinctCaptures);
+  ok(s.duplicateRows === 2, 'duplicateRows = 2', s.duplicateRows);
+  ok(s.contentDuplicateRows === 2, 'contentDuplicateRows names the 2 found by MD5', s.contentDuplicateRows);
+  // without hashes it would have been 4 "distinct" trees
+  const legacy = c.treeDigestSummarize_(rows);
+  ok(legacy.distinctCaptures === 4, 'WITHOUT md5 the old code says 4 (the defect)', legacy.distinctCaptures);
+  ok(legacy.contentDuplicateRows === 0, 'no false positives when unhashing', legacy.contentDuplicateRows);
+}
+
+console.log('\n-- ANTI-TEST: the shared _MIIBIjANBgkqhkiG9w0B suffix must NOT collapse everything --');
+{
+  const c = makeCtx();
+  const rows = [
+    { sheetRow: 2, photoUrl: 'u/20261014065615_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '1', longitude: '2', status: 'NEW', species: 'A' },
+    { sheetRow: 3, photoUrl: 'u/20261014065633_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '1', longitude: '2', status: 'NEW', species: 'B' },
+    { sheetRow: 4, photoUrl: 'u/20261014232009_MIIBIjANBgkqhkiG9w0B.jpg', latitude: '1', longitude: '2', status: 'NEW', species: 'C' }
+  ];
+  // three genuinely different files
+  const md5Map = {
+    '20261014065615_MIIBIjANBgkqhkiG9w0B.jpg': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    '20261014065633_MIIBIjANBgkqhkiG9w0B.jpg': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    '20261014232009_MIIBIjANBgkqhkiG9w0B.jpg': 'cccccccccccccccccccccccccccccccc'
+  };
+  const s = c.treeDigestSummarize_(rows, { md5Map: md5Map });
+  ok(s.distinctCaptures === 3, 'three distinct files stay 3 distinct trees', s.distinctCaptures);
+  ok(s.contentDuplicateRows === 0, 'no spurious collapse on shared key-file suffix', s.contentDuplicateRows);
+}
+
+console.log('\n-- hash unavailable / partial coverage degrades to legacy --');
+{
+  const c = makeCtx();
+  const rows = [
+    { sheetRow: 2, photoUrl: 'u/20261014065615_x.jpg', latitude: '1', longitude: '2', status: 'NEW', species: 'A' },
+    { sheetRow: 3, photoUrl: 'u/20261014231932_x.jpg', latitude: '1', longitude: '2', status: 'NEW', species: 'A' }
+  ];
+  ok(c.treeDigestSummarize_(rows, { md5Map: {} }).distinctCaptures === 2,
+     'empty md5Map -> legacy timemark behaviour (2)', null);
+  ok(c.treeDigestSummarize_(rows, { md5Map: null }).distinctCaptures === 2,
+     'null md5Map -> legacy behaviour', null);
+  // only one of the two hashed => cannot prove sameness, must stay 2
+  const partial = c.treeDigestSummarize_(rows, { md5Map: { '20261014065615_x.jpg': 'deadbeef' } });
+  ok(partial.distinctCaptures === 2, 'partial hashes never guess a collapse', partial.distinctCaptures);
+}
+
+console.log('\n-- treeDigestCaptureKey_ / photo filename --');
+{
+  const c = makeCtx();
+  ok(c.treeDigestPhotoFile_('https://x/tree/main/images/20261014231932_AB.jpg') === '20261014231932_AB.jpg', 'bare filename');
+  ok(c.treeDigestPhotoFile_('https://x/images/a.jpg?raw=true') === 'a.jpg', 'strips query string');
+  ok(c.treeDigestPhotoFile_('') === '', 'empty -> empty');
+  ok(c.treeDigestCaptureKey_('u/a.jpg', 9, { 'a.jpg': 'hash1' }) === 'hash1', 'md5 wins over timemark');
+  ok(c.treeDigestCaptureKey_('u/20261014065615_a.jpg', 9, null) === '20261014065615', 'falls back to timemark');
+  ok(c.treeDigestCaptureKey_('', 9, null) === 'sheetRow-9', 'fallback is per-row, never shared');
+}
+
+console.log('\n-- UrlFetchApp present but failing => digest still sends --');
+{
+  const c = makeCtx();
+  let fetched = 0;
+  c.UrlFetchApp = { fetchAll: () => { fetched++; throw new Error('network down'); } };
+  c.Utilities.DigestAlgorithm = { MD5: 'MD5' };
+  c.Utilities.computeDigest = () => [];
+  const map = c.treeDigestContentMd5s_(['u/20261014065615_a.jpg']);
+  ok(map['20261014065615_a.jpg'] === null, 'failed fetch leaves file unhashed', map);
+  ok(fetched === 1, 'attempted the fetch', fetched);
+}
+{
+  const c = makeCtx();
+  c.UrlFetchApp = { fetchAll: (reqs) => reqs.map(() => ({
+    getResponseCode: () => 200,
+    getBlob: () => ({ getBytes: () => [1, 2, 3] })
+  })) };
+  c.Utilities.DigestAlgorithm = { MD5: 'MD5' };
+  c.Utilities.computeDigest = (alg, bytes) => [0xDE, 0xAD, 0xBE, 0xEF];
+  const map = c.treeDigestContentMd5s_(['u/20261014065615_a.jpg']);
+  ok(map['20261014065615_a.jpg'] === 'deadbeef', 'md5 hex computed + stored', map);
+  ok(c._store['TREE_DIGEST_MD5_20261014065615_a.jpg'] === 'deadbeef', 'cached in Script Properties');
+}
+{
+  const c = makeCtx();
+  c.UrlFetchApp = { fetchAll: () => { throw new Error('x'); } };
+  c.Utilities.DigestAlgorithm = { MD5: 'MD5' };
+  c.Utilities.computeDigest = () => [];
+  // cross-realm: the map is built inside the vm, so use keys() not instanceof
+  ok(Object.keys(c.treeDigestContentMd5s_([])).length === 0, 'empty input returns empty map');
+}
+
 console.log('\n' + (fails === 0 ? 'ALL ' + passes + ' PASSED' : fails + ' FAILED, ' + passes + ' passed'));
 process.exit(fails === 0 ? 0 : 1);
