@@ -506,12 +506,43 @@ function normalizeSalesEventOptionalField(raw) {
 function matchOptionalSalesField_(message, label) {
   const re = new RegExp('- ' + label + ':[^\\S\\n]*([^\\n]*)', 'i');
   const m = (message || '').match(re);
-  return normalizeSalesEventOptionalField(m ? m[1] : '');
+  const raw = normalizeSalesEventOptionalField(m ? m[1] : '');
+  return looksLikeLabelLeak_(raw) ? '' : raw;
+}
+
+/**
+ * True when a parsed optional-field value is really the NEXT label line, not a value.
+ *
+ * Guards two data-corruption defects that reached production on 2026-12-03:
+ *   1. A regex separator using `\s*` can swallow the newline, so an EMPTY field
+ *      (`- Owner email:` with nothing after the colon) captures the following
+ *      label line instead. QR 2024PAULO_20251012 got "- Stripe Session ID:"
+ *      written into Agroverse QR codes column L this way.
+ *   2. The same shape arriving WITH a trailing value
+ *      ("- Submission Source: dao_client / cash sale, local pickup") also leaked
+ *      into column L (rows 402 / 1830 / 1987).
+ *
+ * A real email never begins with "-", and the one legitimate non-email marker in use
+ * ("anonymous cash sale - no customer email") does not either. An `@`-only test is
+ * deliberately NOT used: live data has 6 legitimate non-email markers it would strip.
+ */
+function looksLikeLabelLeak_(value) {
+  const v = String(value == null ? '' : value).trim();
+  if (!v) return false;                 // empty is empty, not a leak
+  if (v.charAt(0) === '-') return true; // "- Label: ..." shape
+  if (v.indexOf('@') !== -1) return false;
+  return /^[A-Z][A-Za-z0-9 \/&()_-]{0,60}:/.test(v) && v.indexOf(':') !== v.length - 1;
 }
 
 /** Update Agroverse QR codes column L (owner email) when the sale payload includes it */
 function updateAgroverseQrOwnerEmail(qrCode, email) {
   if (!qrCode || !email) return false;
+  // Defence in depth: never write a leaked label line into the owner-email column.
+  // Checked BEFORE any sheet access so it fails fast and is unit-testable.
+  if (looksLikeLabelLeak_(email)) {
+    Logger.log(`Refusing to write label-leak into owner email for QR ${qrCode}: ${email}`);
+    return false;
+  }
   try {
     const agroverseSpreadsheet = SpreadsheetApp.openByUrl(AGROVERSE_QR_SHEET_URL);
     const agroverseSheet = agroverseSpreadsheet.getSheetByName(AGROVERSE_QR_SHEET_NAME);
