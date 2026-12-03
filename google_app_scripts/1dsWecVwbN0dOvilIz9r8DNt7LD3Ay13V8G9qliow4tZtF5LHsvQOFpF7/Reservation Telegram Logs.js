@@ -63,9 +63,16 @@ const RSV_QR_OWNER_EMAIL_COL_IDX = 11; // L (0-based) Owner Email
 // ---------------------------------------------------------------- parsing
 /** Extract "- Label: value" from an event payload; '' when absent. */
 function rsvParseField_(message, label) {
-  const re = new RegExp('-\\s*' + label + '\\s*:\\s*([^\\n]+)', 'i');
+  // `[^\S\n]*` (NOT `\s*`) before the capture group: with `\s*` the separator
+  // could swallow the newline, so an EMPTY field (`- Buyer Email:` with nothing
+  // after the colon) captured the following line -- that is how
+  // "- Stripe Session ID:" reached Agroverse QR codes column L for
+  // 2024PAULO_20251012 on 2026-12-03. `([^\n]*)` also allows a legitimately
+  // empty value, which `+` forbade.
+  const re = new RegExp('-\\s*' + label + '\\s*:[^\\S\\n]*([^\\n]*)', 'i');
   const m = (message || '').match(re);
-  return m ? m[1].trim() : '';
+  const raw = m ? m[1].trim() : '';
+  return looksLikeLabelLeak_(raw) ? '' : raw;
 }
 
 /** Parse a [RESERVATION EVENT] payload. Returns null when the tag is absent. */
