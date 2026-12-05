@@ -53,6 +53,10 @@ const MANAGER_COL_DEST = 20; // Column U (Manager Name)
 const GUARDIAN_NAME_COL_DEST = 29; // Column AD (Tree Guardian Name)
 const SOLD_DATE_COL_DEST = 26; // Column AA (Sold Date) — moved off column W (2026-08-20): live sheet col W is 'Review Email Sent Date' (review workflow), so the stamp must not land there. AA is a free column (grid max 28).
 const STRIPE_SESSION_COL_DEST = 25; // Column Z (Stripe Session ID)
+// Column AI (1-based 35) = 'Buyer Name'. NOTE: these constants are 0-BASED and every write adds
+// +1, so the value here is 34, not 35. KAN-184 specified 35, which would have written AJ and left
+// AI empty — verified against live Agroverse QR codes!A1:AI1 (AI1 = 'Buyer Name', last column).
+const BUYER_NAME_COL_DEST = 34; // Column AI (Buyer Name)
 
 // Event marker
 const EVENT_MARKER = '[QR CODE UPDATE EVENT]';
@@ -72,7 +76,8 @@ const QR_UPDATE_TRACKING_HEADERS = [
   'Stripe Session ID',
   'Shipping Provider',
   'Tracking Number',
-  'Guardian Name Updated'
+  'Guardian Name Updated',
+  'Buyer Name Updated'
 ];
 
 /**
@@ -390,6 +395,13 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
           updatesMade = true;
         }
 
+        if (extracted.buyerName) {
+          // Update buyer name (Column AI, index 34)
+          destSheet.getRange(qrCodeRowIndex, BUYER_NAME_COL_DEST + 1).setValue(extracted.buyerName);
+          Logger.log(`Row ${rowNumber}: Updated buyer name for QR code "${extracted.qrCode}" to "${extracted.buyerName}"`);
+          updatesMade = true;
+        }
+
         if (updatesMade) {
           // Record in tracking sheet (do NOT write column J of Telegram Chat Logs —
           // that column is owned by the TDG scoring script)
@@ -406,7 +418,8 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
             extracted.stripeSessionId || '',
             extracted.shippingProvider || '',
             extracted.trackingNumber || '',
-            extracted.guardianName || ''
+            extracted.guardianName || '',
+            extracted.buyerName || ''
           ];
           trackingSheet.appendRow(trackingRow);
           
@@ -579,6 +592,7 @@ function extractQrCodeUpdateInfo(message) {
     status: null,
     email: null,
     guardianName: null,
+    buyerName: null,
     hasStripeUpdate: false,
     stripeSessionId: null,
     shippingProvider: null,
@@ -610,6 +624,19 @@ function extractQrCodeUpdateInfo(message) {
       // client can always emit the line without ever clearing an existing name.
       if (guardianValue && !/^--\s*no change\s*--$/i.test(guardianValue)) {
         result.guardianName = guardianValue;
+      }
+    }
+
+    // Extract Buyer Name (optional) -> Column AI.
+    // Distinct from Associated Member (col U) and Owner Email (col L): this is the end customer the
+    // bag was sold to. Accepts 'Buyer Name:' and the short alias 'Buyer:'.
+    // Follows the Tree Guardian Name convention: the '-- No change --' placeholder / empty value
+    // means "not supplied", so the client can always emit the line without clearing a stored name.
+    const buyerMatch = message.match(/-\s+Buyer(?:\s+Name)?\s*:\s*([^\n]+)/i);
+    if (buyerMatch) {
+      const buyerValue = buyerMatch[1].trim();
+      if (buyerValue && !/^--\s*no change\s*--$/i.test(buyerValue)) {
+        result.buyerName = buyerValue;
       }
     }
 
