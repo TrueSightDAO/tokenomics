@@ -345,8 +345,11 @@ function parseCapitalInjectionMessage(message) {
       details.ledgerUrl = ledgerUrlMatch[1].trim();
     }
     
-    // Extract amount: "- Amount: $5000.00 USD" or "- Amount: $0 USD"
-    const amountMatch = message.match(/- Amount:\s*\$?([0-9,]*\.?[0-9]+)\s*USD?/i);
+    // Extract amount: "- Amount: $5000.00 USD" (historic dapp format) OR
+    // "- Amount: 2194.68" (bare number, what the dao_client CLI emits).
+    // The currency token is OPTIONAL; [ \t]* (not \s*) so an empty Amount line
+    // cannot traverse a newline and steal a number from the Description.
+    const amountMatch = message.match(/- Amount:[ \t]*\$?([0-9,]*\.?[0-9]+)[ \t]*(?:USD)?/i);
     if (amountMatch) {
       details.amount = parseFloat(amountMatch[1].replace(/,/g, ''));
     }
