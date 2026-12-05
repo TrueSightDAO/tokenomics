@@ -380,6 +380,50 @@ function getReporterName(telegramHandle, contributorName) {
  */
 var VALID_LEDGER_URL_CACHE_ = null;
 
+/**
+ * Derive "QR Code Sales" column G (AGL Ledger URL) from the Agroverse QR codes
+ * tab, whose column C carries each QR's ledger assignment.
+ *
+ * A [SALES EVENT] may name MANY QR codes in one "- Item:" line - QR Code Sales
+ * row 535 (2026-06-20) lists 40. getAgroverseValue() resolves a single code, so
+ * a multi-code line yielded a blank column G, no tokenizer claimed the row, and
+ * the sale sat unbooked and invisible. This resolves every code in the line and
+ * returns the ledger only when they agree.
+ *
+ * Returns '' (column G stays blank) when codes disagree or none is registered.
+ * Never guesses - a wrong ledger is worse than a blank one.
+ */
+function getAgroverseQrLedgerUrl_(qrValue) {
+  const codes = String(qrValue || '')
+    .split(',')
+    .map(function (s) { return s.trim(); })
+    .filter(function (s) { return s.length > 0; });
+
+  if (codes.length === 0) return '';
+  if (codes.length === 1) return getAgroverseValue(codes[0]);
+
+  const seen = {};
+  let resolved = 0;
+  for (let i = 0; i < codes.length; i++) {
+    const ledger = getAgroverseValue(codes[i]);
+    if (ledger) { seen[ledger] = true; resolved++; }
+  }
+  const distinct = Object.keys(seen);
+
+  if (distinct.length === 1) {
+    if (resolved !== codes.length) {
+      Logger.log('getAgroverseQrLedgerUrl_: ' + (codes.length - resolved) +
+        ' of ' + codes.length + ' QR code(s) have no ledger record; using ' + distinct[0]);
+    }
+    return distinct[0];
+  }
+
+  Logger.log('getAgroverseQrLedgerUrl_: ' + codes.length + ' QR code(s) resolve to ' +
+    distinct.length + ' ledger(s)' + (distinct.length ? ' [' + distinct.join(', ') + ']' : '') +
+    '; leaving column G blank');
+  return '';
+}
+
 function getValidLedgerUrlSet_() {
   if (VALID_LEDGER_URL_CACHE_) return VALID_LEDGER_URL_CACHE_;
   const set = {};
@@ -1126,7 +1170,7 @@ function parseTelegramChatLogs() {
       updateAgroverseQrStatus(qrCode);
       applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider);
 
-      const agroverseValue = getAgroverseValue(qrCode);
+      const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
       const inventoryType = getAgroverseInventoryType(qrCode);
 
       const rowToAppend = [
@@ -1306,7 +1350,7 @@ function processSpecificRow(rowIndex) {
     updateAgroverseQrStatus(qrCode);
     applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider);
 
-    const agroverseValue = getAgroverseValue(qrCode);
+    const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
     const inventoryType = getAgroverseInventoryType(qrCode);
 
     const rowToAppend = [
