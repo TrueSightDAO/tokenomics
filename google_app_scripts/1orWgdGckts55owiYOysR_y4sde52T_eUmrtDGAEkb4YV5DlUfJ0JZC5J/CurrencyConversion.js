@@ -806,6 +806,22 @@ function doGet(e) {
     }
   }
 
+  if (action === 'parseAndProcessCapitalInjectionLogs') {
+    try {
+      Logger.log('Webhook triggered: parseAndProcessCapitalInjectionLogs');
+      var result = parseAndProcessCapitalInjectionLogs();
+      Logger.log('Webhook processing completed');
+      return ContentService
+        .createTextOutput('\u2705 Capital injection logs: ' + JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.TEXT);
+    } catch (err) {
+      Logger.log(`\u274c Error in parseAndProcessCapitalInjectionLogs: ${err.message}`);
+      return ContentService
+        .createTextOutput('\u274c Error: ' + err.message)
+        .setMimeType(ContentService.MimeType.TEXT);
+    }
+  }
+
   if (action === 'installTimeTrigger') {
     try {
       var result = installTimeTrigger();
