@@ -876,16 +876,34 @@ source check (`SUNMINT_FARMER_SETTLEMENT_AND_BATCH_LINK_PLAN.md` §0.10).
 ---
 
 ##### Sheet: `States`
-**Purpose:** Reference sheet for status values
+**Purpose:** Reference sheet for status values — the **dropdown authority** for `QR Code Sales` column **J** and other status columns on this spreadsheet
 
 **Sheet URL:** https://docs.google.com/spreadsheets/d/1qbZZhf-_7xzmDTriaJVWj6OZshyQsFkdsAV8-pyzASQ/edit#gid=225494713
 
-**Header Row:** 2
+**Header Row:** 1 (the single label `Scoring States` in **A1**)
 
 | Column | Name | Type | Description |
 |--------|------|------|-------------|
-| A | TOKENIZED | String | Status value |
-| B | When the sales record is updated directly on our main ledger | String | Description |
+| A | Status value | String | One status literal per row (from **A2** down). No column header — **A1** holds the section label `Scoring States` |
+| B | Description | String | Plain-English meaning of the status in **A** on the same row |
+
+**Values (as at 2026-12-05):** `TOKENIZED` (A2), `ACCOUNTED` (A3), `DUPLICATE` (A4), `IGNORED` (A5),
+`UNAUTHORIZED` (A6), **`BLOCKED` (A7 — added 2026-12-05)**.
+
+> ⚠️ **This is a live dropdown source, not just documentation.** `QR Code Sales` column **J** carries a
+> data-validation rule pointing at the **range** `States!$A$2:$A$1000`, so any status value appended
+> inside rows 2–1000 becomes selectable with **no rule change**. That is why `BLOCKED` was appended
+> rather than a validation rule being edited. Other sheets on this spreadsheet use their own
+> `States!$A$…` ranges, so **appending a value widens every one of those lists** — only add a value
+> that is meaningful to all consumers.
+>
+> ⚠️ **Pre-existing gap:** `PROCESSING` is written to column **J** by the offchain sale tokenizer but is
+> **not** present in this tab, so selecting it by hand trips validation. Flagged, not silently added —
+> it was out of scope for the `BLOCKED` change.
+
+**Note:** this section previously documented row 2 as the "header row" and `TOKENIZED` / its
+description sentence as column names. That was a migration artefact of the structure scrape — row 2 is
+the first **data** row, not a header.
 
 ---
 
