@@ -678,8 +678,9 @@ function createQRCodeRecordsInAgroverse(currencyName, quantity, contributorName,
     // Fail closed on a bad Ledger. Col C must resolve to a ledger listed in
     // Shipment Ledger Listing col L, otherwise the mint produces SOLD-with-no-legs
     // rows that cannot be routed to a shipment. See AGROVERSE_QR_LEDGER_COLUMN.md.
-    const validLedgerIds = loadValidLedgerIdsFromShipmentLedger_(spreadsheet);
-    const ledgerProblem = validateLedgerUrl_(currencyData.ledger, validLedgerIds);
+    const validLedgerListing = buildValidLedgerListing_(spreadsheet);
+    const validLedgerIds = validLedgerListing === null ? null : buildLedgerIdSet_(validLedgerListing);
+    const ledgerProblem = validateLedgerUrl_(currencyData.ledger, validLedgerIds, validLedgerListing);
     if (ledgerProblem) {
       throw new Error(
         'Refusing to mint "' + currencyName + '": Currencies col F (ledger) is invalid - ' +
@@ -687,6 +688,11 @@ function createQRCodeRecordsInAgroverse(currencyName, quantity, contributorName,
         SHIPMENT_LEDGER_LISTING_TAB_ + ' col L before generating QR codes.'
       );
     }
+    // Normalise to the exact col L string before it reaches col C (KAN-208). The
+    // validator above rejects non-canonical input; this also rescues rows whose
+    // Currencies col F is a mere variant, and keeps col C == col L byte-for-byte.
+    currencyData.ledger = canonicalLedgerUrlFromListing_(currencyData.ledger, validLedgerListing) ||
+                          canonicalLedgerUrl_(currencyData.ledger);
     
     // Use the zip file name provided by the frontend instead of generating our own
     const zipFileName = expectedZipFileName || generateZipFileName(currencyName, generateBatchId());
@@ -774,34 +780,18 @@ function extractLedgerId_(url) {
  * @return {Object<string,boolean>|null} id map, or null when the guard is disabled
  */
 function loadValidLedgerIdsFromShipmentLedger_(spreadsheet) {
-  var ids = {};
-  try {
-    var sheet = spreadsheet.getSheetByName(SHIPMENT_LEDGER_LISTING_TAB_);
-    if (!sheet) {
-      Logger.log('loadValidLedgerIdsFromShipmentLedger_: tab "' +
-                 SHIPMENT_LEDGER_LISTING_TAB_ + '" not found - ledger guard disabled');
-      return null;
-    }
-    var lastRow = sheet.getLastRow();
-    if (lastRow < 2) return ids;
-    var colL = sheet.getRange(2, 12, lastRow - 1, 1).getValues();
-    for (var i = 0; i < colL.length; i++) {
-      var id = extractLedgerId_(colL[i][0]);
-      if (id) ids[id] = true;
-    }
-  } catch (e) {
-    Logger.log('loadValidLedgerIdsFromShipmentLedger_ failed - guard disabled: ' + e.message);
-    return null;
-  }
-  return ids;
+  var listing = buildValidLedgerListing_(spreadsheet);
+  if (listing === null) return null; // guard disabled, same semantics as before
+  return buildLedgerIdSet_(listing);
 }
 
 /**
  * @param {string} ledgerUrl candidate ledger value
  * @param {Object<string,boolean>|null} validLedgerIds from loadValidLedgerIdsFromShipmentLedger_
+ * @param {Object<string,string>|null} validLedgerListing id -> canonical col L URL
  * @return {string|null} null when valid (or guard disabled), else a reason string
  */
-function validateLedgerUrl_(ledgerUrl, validLedgerIds) {
+function validateLedgerUrl_(ledgerUrl, validLedgerIds, validLedgerListing) {
   if (validLedgerIds === null) return null; // guard disabled (see helper note)
   var raw = ledgerUrl ? String(ledgerUrl).trim() : '';
   if (!raw) return 'it is blank';
@@ -811,7 +801,104 @@ function validateLedgerUrl_(ledgerUrl, validLedgerIds) {
     return '"' + raw + '" resolves to ledger "' + id + '", which is not listed in ' +
            SHIPMENT_LEDGER_LISTING_TAB_ + ' col L';
   }
+  // Shape check, not just id presence: a value that RESOLVES correctly but is not
+  // the exact col L string still corrupts the downstream tokenizer, which routes on
+  // the raw string. e.g. .../shipments/agl13/index.html -> route 'none' -> silent drop.
+  var canonical = canonicalLedgerUrlFromListing_(raw, validLedgerListing);
+  if (canonical && canonical !== raw) {
+    return '"' + raw + '" resolves to ledger "' + id + '" but is not the canonical ' +
+           SHIPMENT_LEDGER_LISTING_TAB_ + ' col L URL ("' + canonical + '"). ' +
+           'Agroverse QR codes col C must equal col L exactly (KAN-208).';
+  }
   return null;
+}
+
+/**
+ * Canonicalize an AGL ledger URL to the form Shipment Ledger Listing col L uses.
+ *
+ * Agroverse QR codes col C must hold the SAME string as Shipment Ledger Listing
+ * col L. Both sales tokenizers derive the contract/route token from col C, and a
+ * non-canonical variant (e.g. the deep-link .../shipments/agl13/index.html form)
+ * resolves to the right ledger id but compares unequal to col L, so the row routes
+ * to 'none' and the sale is dropped with no error. Reported as KAN-188; this is the
+ * generator-side half of KAN-208.
+ *
+ *   https://agroverse.shop/agl13                        -> https://agroverse.shop/agl13
+ *   https://agroverse.shop/shipments/agl13              -> https://agroverse.shop/agl13
+ *   https://agroverse.shop/shipments/agl13/index.html   -> https://agroverse.shop/agl13
+ *   (query string, fragment and trailing slash stripped)
+ *
+ * Non-AGL ledgers (MAIN, BEC, EDIT, PP1, SEF1) are returned unchanged: their
+ * canonical col L form is a different origin/path and is not derivable here.
+ *
+ * @param {string} ledgerUrl
+ * @return {string} canonical URL, or the trimmed input when it is not an AGL URL
+ */
+function canonicalLedgerUrl_(ledgerUrl) {
+  var raw = ledgerUrl ? String(ledgerUrl).trim() : '';
+  if (!raw) return '';
+  // Foreign hosts are left alone - never rewrite someone else's URL onto ours.
+  if (/^https?:\/\//i.test(raw) && !/^https?:\/\/(www\.)?agroverse\.shop(\/|$)/i.test(raw)) {
+    return raw;
+  }
+  var m = raw.replace(/[?#].*$/, '')
+             .match(/(?:\/shipments)?\/agl([0-9]+)(?:\/index\.html)?\/?$/i);
+  if (!m) return raw;
+  return 'https://agroverse.shop/agl' + m[1];
+}
+
+/**
+ * Build the id -> canonical URL map from Shipment Ledger Listing col L.
+ * @param {Spreadsheet} spreadsheet
+ * @return {Object<string,string>|null} null when the tab cannot be read (guard disabled)
+ */
+function buildValidLedgerListing_(spreadsheet) {
+  var listing = {};
+  try {
+    var sheet = spreadsheet.getSheetByName(SHIPMENT_LEDGER_LISTING_TAB_);
+    if (!sheet) {
+      Logger.log('buildValidLedgerListing_: tab "' + SHIPMENT_LEDGER_LISTING_TAB_ +
+                 '" not found - ledger guard disabled');
+      return null;
+    }
+    var lastRow = sheet.getLastRow();
+    if (lastRow < 2) return listing;
+    var colL = sheet.getRange(2, 12, lastRow - 1, 1).getValues();
+    for (var i = 0; i < colL.length; i++) {
+      var raw = colL[i][0] ? String(colL[i][0]).trim() : '';
+      if (!raw) continue;
+      var id = extractLedgerId_(raw);
+      if (id) listing[id] = canonicalLedgerUrl_(raw);
+    }
+  } catch (e) {
+    Logger.log('buildValidLedgerListing_ failed - guard disabled: ' + e.message);
+    return null;
+  }
+  return listing;
+}
+
+/**
+ * Canonical col L URL for whatever ledger this value resolves to.
+ * @param {string} ledgerUrl
+ * @param {Object<string,string>|null} validLedgerListing
+ * @return {string} canonical URL, or '' when unresolvable
+ */
+function canonicalLedgerUrlFromListing_(ledgerUrl, validLedgerListing) {
+  var id = extractLedgerId_(ledgerUrl);
+  if (!id || !validLedgerListing) return '';
+  return validLedgerListing[id] || '';
+}
+
+/**
+ * @param {Object<string,string>} validLedgerListing
+ * @return {Object<string,boolean>}
+ */
+function buildLedgerIdSet_(validLedgerListing) {
+  var ids = {};
+  for (var k in validLedgerListing) {
+    if (Object.prototype.hasOwnProperty.call(validLedgerListing, k)) ids[k] = true;
+  }
+  return ids;
 }
 
 // Helper function to find currency in Agroverse Currencies sheet
@@ -1968,13 +2055,14 @@ function handleRegisterSingleQRCode(params) {
   // Ledger (col C) must never be a copy of the landing page. Resolve it from the
   // request, else from the Currencies row, and validate against Shipment Ledger
   // Listing col L. See AGROVERSE_QR_LEDGER_COLUMN.md.
-  var validLedgerIds = loadValidLedgerIdsFromShipmentLedger_(spreadsheet);
+  var validLedgerListing = buildValidLedgerListing_(spreadsheet);
+  var validLedgerIds = validLedgerListing === null ? null : buildLedgerIdSet_(validLedgerListing);
   var resolvedLedger = ledgerParam;
   if (!resolvedLedger && currency) {
     var currencyRow = findCurrencyInAgroverse(spreadsheet.getSheetByName('Currencies'), currency);
     if (currencyRow) resolvedLedger = currencyRow.ledger;
   }
-  var ledgerProblem = validateLedgerUrl_(resolvedLedger, validLedgerIds);
+  var ledgerProblem = validateLedgerUrl_(resolvedLedger, validLedgerIds, validLedgerListing);
   if (ledgerProblem) {
     return jsonResponse_({
       status: 'error',
@@ -1982,6 +2070,9 @@ function handleRegisterSingleQRCode(params) {
                '. Pass a ledger URL that appears in ' + SHIPMENT_LEDGER_LISTING_TAB_ + ' col L.'
     }, 400);
   }
+  // Guarantee col C equals col L exactly (KAN-208).
+  resolvedLedger = canonicalLedgerUrlFromListing_(resolvedLedger, validLedgerListing) ||
+                   canonicalLedgerUrl_(resolvedLedger);
 
   var newRow = [
     qrCode,
