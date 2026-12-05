@@ -537,9 +537,17 @@ hide it. To **unblock** a row: fix the cause (usually column **G**, or `Currenci
 **Guard:** `blockRow_()` refuses to overwrite `ACCOUNTED` or `PROCESSING`, so a booked row can never
 be silently un-booked.
 
-> The live **`States`** tab on this spreadsheet is the dropdown authority for these values, and it does
-> **not** yet list `BLOCKED`. Adding it there is an open follow-up so a human can select the status by
-> hand without tripping validation.
+> **`States` tab (added 2026-12-05).** `BLOCKED` was appended to the live **`States`** tab at `States!A7`
+> with its description, so it is now selectable in the column **J** dropdown without tripping validation.
+> The dropdown is range-bound (`States!$A$2:$A$1000`), so appending inside that range needed no rule change.
+>
+> ⚠️ **Pre-existing gap, not fixed:** `PROCESSING` is **also** absent from the `States` tab even though the
+> offchain tokenizer writes it to column **J**, so setting it by hand trips validation today. Flagged rather
+> than silently widened, since only `BLOCKED` was in scope.
+>
+> `all_sheets_structure.json` does **not** need regenerating for this: `get_all_sheets.py` records the sheet's
+> *header row* (row **2** = `TOKENIZED` + description) via `find_header_row`'s most-text-cells heuristic, not
+> the full value list, so appending a value below it is invisible to that file.
 
 ---
 
