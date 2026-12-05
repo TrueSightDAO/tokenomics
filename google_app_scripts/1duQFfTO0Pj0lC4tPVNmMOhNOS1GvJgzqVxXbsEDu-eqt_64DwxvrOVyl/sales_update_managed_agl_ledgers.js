@@ -36,6 +36,10 @@ const SALES_DATE_COL = 7; // Column H
 const INVENTORY_TYPE_COL = 8; // Column I
 const TOKENIZED_STATUS_COL = 9; // Column J
 const OFFCHAIN_ROW_NUMS_COL = 10; // Column K
+// Terminal status for a row the tokenizer could NOT route. Distinct from blank on
+// purpose: blank means "not processed yet / retry", BLOCKED means "looked at, cannot
+// be booked, a human must act". See blockRow_ and KAN-208 AC 3.
+const BLOCKED_STATUS = 'BLOCKED';
 const MESSAGE_COL = 2; // Column C
 const CONTRIBUTOR_NAME_COL = 3; // Column D
 const QR_CODE_COL = 4; // Column E
@@ -401,6 +405,77 @@ function sendNonAgl4TransactionNotification(qrCode, contributorName, aglContract
   }
 }
 
+/**
+ * Flag a row the tokenizer could not route, so it can never be mistaken for lag.
+ *
+ * Every unrouted row used to be a Logger.log + continue: the row stayed on
+ * 'QR Code Sales' with a BLANK status forever while its siblings booked, so the
+ * sale simply looked late. That is exactly how 2025_20261025_8 (Milena Smith) sat
+ * unexplained for three days - the tokenizer knew the reason and only said so in a
+ * log nobody reads. Reported as KAN-188; this is acceptance criterion 3 of KAN-208.
+ *
+ * Never overwrites a terminal status, so a booked row can never be un-booked.
+ *
+ * @param {Sheet} sourceSheet 'QR Code Sales'
+ * @param {number} rowIndex 0-based loop index (sheet row number = rowIndex + 1)
+ * @param {string} qrCode the row's QR code, for the alert
+ * @param {string} reason short human-readable cause
+ * @param {Array<Object>} blockedRows accumulator, alerted once per run
+ * @return {string} reason (for logging)
+ */
+function blockRow_(sourceSheet, rowIndex, qrCode, reason, blockedRows) {
+  const rowNumber = rowIndex + 1;
+  const statusCell = sourceSheet.getRange(rowNumber, TOKENIZED_STATUS_COL + 1);
+  const current = statusCell.getValue();
+  if (current === 'ACCOUNTED' || current === 'PROCESSING') {
+    Logger.log(`blockRow_: row ${rowNumber} already '${current}'; not overwriting`);
+    return reason;
+  }
+  statusCell.setValue(BLOCKED_STATUS);
+  // Col K carries the booked row numbers on success and is blank otherwise, so it is
+  // the one free slot to leave the cause where a human will actually find it.
+  const reasonCell = sourceSheet.getRange(rowNumber, OFFCHAIN_ROW_NUMS_COL + 1);
+  reasonCell.setNumberFormat('@');
+  reasonCell.setValue('BLOCKED: ' + reason);
+  if (blockedRows) {
+    blockedRows.push({ row: rowNumber, qrCode: qrCode || '', reason: reason });
+  }
+  Logger.log(`blockRow_: row ${rowNumber} (${qrCode || 'no QR'}) ${BLOCKED_STATUS} - ${reason}`);
+  return reason;
+}
+
+/**
+ * Alert once per run that N rows could not be routed. Best-effort: a Telegram
+ * failure must never abort the loop, the sheet flags are the durable record.
+ * @param {Array<Object>} blockedRows from blockRow_
+ */
+function notifyBlockedRows_(blockedRows) {
+  if (!blockedRows || blockedRows.length === 0) return;
+  const token = creds.TELEGRAM_API_TOKEN;
+  const chatId = '-1002190388985';
+  const lines = blockedRows.slice(0, 15).map(function (r) {
+    return `  row ${r.row}${r.qrCode ? ' · ' + r.qrCode : ''} · ${r.reason}`;
+  });
+  if (blockedRows.length > 15) lines.push(`  ...and ${blockedRows.length - 15} more`);
+  const messageText = `[BLOCKED] ${blockedRows.length} sale row(s) on 'QR Code Sales' could not be routed to a ledger and were NOT booked:\n\n` +
+    lines.join('\n') +
+    `\n\nThese now read BLOCKED in column J with the cause in column K. They will not retry on their own - a human must fix the row. See KAN-208.`;
+  if (!token) {
+    Logger.log('notifyBlockedRows_: TELEGRAM_API_TOKEN not set; flags written but alert skipped');
+    return;
+  }
+  try {
+    UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify({ chat_id: chatId, text: messageText }),
+      muteHttpExceptions: true
+    });
+  } catch (e) {
+    Logger.log(`notifyBlockedRows_: alert failed (non-fatal): ${e.message}`);
+  }
+}
+
 // Function to process Scored Chatlogs for non-agl4 transactions
 function processNonAgl4Transactions() {
   // Get source and offchain spreadsheets
@@ -414,6 +489,8 @@ function processNonAgl4Transactions() {
   
   // Counter for processed rows
   let processedRows = 0;
+  // Rows the tokenizer could not route this run (see blockRow_).
+  const blockedRows = [];
   
   // Process source data, skipping header row
   for (let i = 1; i < sourceData.length; i++) {
@@ -429,7 +506,8 @@ function processNonAgl4Transactions() {
       // Extract AGL contract name
       const aglContractName = extractAglContractName(agroverseValue);
       if (!aglContractName) {
-        Logger.log(`Skipping row ${i + 1}: Invalid AGL contract name in ${agroverseValue}`);
+        blockRow_(sourceSheet, i, sourceData[i][QR_CODE_COL],
+          `column G does not name a routable ledger: "${agroverseValue}"`, blockedRows);
         continue;
       }
       
@@ -438,7 +516,8 @@ function processNonAgl4Transactions() {
       Logger.log(agroverseValue);
       const destSheetUrl = resolveRedirect(agroverseValue);
       if (!destSheetUrl || !destSheetUrl.includes('docs.google.com/spreadsheets')) {
-        Logger.log(`Skipping row ${i + 1}: Invalid or non-spreadsheet redirect URL ${destSheetUrl}`);
+        blockRow_(sourceSheet, i, sourceData[i][QR_CODE_COL],
+          `ledger URL did not redirect to a spreadsheet (got: ${destSheetUrl || 'nothing'})`, blockedRows);
         continue;
       }
       
@@ -462,11 +541,13 @@ function processNonAgl4Transactions() {
         const destSpreadsheet = SpreadsheetApp.openByUrl(destSheetUrl);
         destSheet = destSpreadsheet.getSheetByName(DEST_SHEET_NAME);
         if (!destSheet) {
-          Logger.log(`Skipping row ${i + 1}: Transactions sheet not found in ${destSheetUrl}`);
+          blockRow_(sourceSheet, i, sourceData[i][QR_CODE_COL],
+            `'${DEST_SHEET_NAME}' tab missing in destination ledger`, blockedRows);
           continue;
         }
       } catch (e) {
-        Logger.log(`Error accessing destination spreadsheet ${destSheetUrl}: ${e.message}`);
+        blockRow_(sourceSheet, i, sourceData[i][QR_CODE_COL],
+          `destination ledger unreachable (${e.message})`, blockedRows);
         continue;
       }
 
@@ -559,6 +640,14 @@ function processNonAgl4Transactions() {
   }
   
   Logger.log(`Processed ${sourceData.length - 1} rows, updated ${processedRows} records.`);
+
+  // Fail LOUD: an unrouted row used to be a log line and nothing else, which is how
+  // a sale sat blank for three days looking like lag (KAN-188 / KAN-208 AC 3).
+  if (blockedRows.length > 0) {
+    Logger.log(`BLOCKED ${blockedRows.length} row(s) this run: ` +
+      blockedRows.map(function (r) { return r.row + ' (' + r.reason + ')'; }).join('; '));
+    notifyBlockedRows_(blockedRows);
+  }
 
   if (processedRows > 0) {
     notifyTreasuryCachePublisher_('sales_update_agl');
