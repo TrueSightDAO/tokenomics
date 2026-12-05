@@ -486,8 +486,8 @@ See [`python_scripts/schema_validation/README.md`](./python_scripts/schema_valid
 | G | AGL Ledger URL | String | URL to ledger |
 | H | Sales Date | Date | Date of sale (YYYYMMDD) |
 | I | Currency | String | Product sold |
-| J | Status | String | **`TOKENIZED`**, **`ACCOUNTED`**, **`PROCESSING`**, **`IGNORED`**, or **empty** (empty = pending ledger processing; **`IGNORED`** = parsed Telegram candidate with no sale appended—see **R**) |
-| K | Ledger Lines Number | String | Comma-separated row numbers |
+| J | Status | String | **`TOKENIZED`**, **`ACCOUNTED`**, **`PROCESSING`**, **`BLOCKED`**, **`DUPLICATE`**, **`IGNORED`**, **`UNAUTHORIZED`**, or **empty** — see *Column J status lifecycle* below for who writes each and how to unblock. (empty = pending ledger processing; **`IGNORED`** = parsed Telegram candidate with no sale appended—see **R**) |
+| K | Ledger Lines Number | String | Comma-separated ledger row numbers on success. When column **J** is **`BLOCKED`**, this cell instead holds `BLOCKED: <cause>` — the reason the row could not be routed. Stored as text (`@`) so a cause is never coerced into a date or number. |
 | L | Owner email | String | From **`[SALES EVENT]`** when present (DApp **report_sales** / list flow); empty for legacy rows |
 | M | Stripe Session ID | String | Parsed from same message; aligns with Stripe checkout column C |
 | N | Shipping Provider | String | EasyPost USPS label text (e.g. `GroundAdvantage - USPS`) when submitted |
@@ -501,6 +501,45 @@ See [`python_scripts/schema_validation/README.md`](./python_scripts/schema_valid
 - [`sales_update_managed_agl_ledgers.gs`](https://github.com/TrueSightDAO/tokenomics/blob/main/google_app_scripts/tdg_inventory_management/sales_update_managed_agl_ledgers.gs) - Updates AGL ledgers with sales
 - [`sales_update_main_dao_offchain_ledger.gs`](https://github.com/TrueSightDAO/tokenomics/blob/main/google_app_scripts/tdg_inventory_management/sales_update_main_dao_offchain_ledger.gs) - Updates main DAO ledger
 - [`sentiment_importer` `QrCodeCheckController`](https://github.com/TrueSightDAO/sentiment_importer/blob/master/app/controllers/qr_code_check_controller.rb) - Appends Stripe checkout rows (**18** columns **A–R**)
+
+#### Column J status lifecycle (the sale-tokenizer state machine)
+
+Column **J** is the idempotency gate for both sale tokenizers: a row is only picked up when **J is empty**
+(`!tokenizedStatus || tokenizedStatus === ''`). Every value below therefore means *"already looked at"*.
+
+| Status | Written by | Retried next run? | Meaning |
+|---|---|---|---|
+| *(empty)* | parser; also the AGL tokenizer when a leg write fails and is rolled back | **yes** | Not yet processed, or a transient failure was reset so it can be retried |
+| `PROCESSING` | offchain tokenizer, before writing legs | no | In flight. Inert if the run dies mid-row — investigate, do not bulk-clear |
+| `ACCOUNTED` | either tokenizer, after legs are written | no — **terminal** | Booked successfully; **K** holds the created row numbers |
+| `BLOCKED` | AGL tokenizer, when it cannot route the row | **no — by design** | Looked at, **cannot** be booked; **K** holds the cause |
+| `IGNORED` | Telegram parser | no | Candidate matched heuristics but no sale row was written (see **R**) |
+| `DUPLICATE` / `UNAUTHORIZED` | manual / parser | no | Out-of-band outcomes; not written by the tokenizers |
+
+**Why `BLOCKED` exists (KAN-208 acceptance criterion 3).** An unroutable row used to be a bare
+`Logger.log(...); continue;` — the row stayed **blank forever** while its sibling codes booked, so a
+permanently dead sale was indistinguishable from ordinary lag. That is exactly how
+`2025_20261025_8` sat unbooked for three days. A blocked row now records its cause in **K** as
+`BLOCKED: <reason>`, and **one Telegram alert per run** lists every blocked row with the explicit
+statement that they will not retry on their own.
+
+The four causes the AGL tokenizer flags:
+
+1. column **G** does not name a routable ledger (e.g. the `…/shipments/agl13/index.html` deep-link form)
+2. the ledger URL does not redirect to a Google Sheet
+3. the `Transactions` tab is missing in the destination ledger
+4. the destination ledger is unreachable
+
+`BLOCKED` is deliberately **sticky** — retrying a malformed row just fails again, so silence would
+hide it. To **unblock** a row: fix the cause (usually column **G**, or `Currencies` col **F**), then
+**clear column J to empty**; the next run picks it up as a fresh candidate.
+
+**Guard:** `blockRow_()` refuses to overwrite `ACCOUNTED` or `PROCESSING`, so a booked row can never
+be silently un-booked.
+
+> The live **`States`** tab on this spreadsheet is the dropdown authority for these values, and it does
+> **not** yet list `BLOCKED`. Adding it there is an open follow-up so a human can select the status by
+> hand without tripping validation.
 
 ---
 
@@ -2051,6 +2090,9 @@ TELEGRAM_FILE_ID_COL = 14     // Column O
 - **PROCESSED** - Successfully processed
 - **ACCOUNTED** - Recorded in final ledger
 - **IGNORED** - `QR Code Sales` column **J**: Telegram sale heuristics matched but no sale row was written (see column **R**); dedupes repeat processing
+- **BLOCKED** - `QR Code Sales` column **J**: the tokenizer could not route the row to a ledger, so it was **not** booked; the cause is recorded in column **K**. Not retried automatically — see *Column J status lifecycle*
+- **TOKENIZED** - `QR Code Sales` column **J**: the sales record was updated directly on the main ledger
+- **DUPLICATE** / **UNAUTHORIZED** - `QR Code Sales` column **J**: out-of-band outcomes; listed on the **`States`** tab
 - **ACTIVE** - Active/enabled (for signatures, QR codes)
 - **INACTIVE** - Disabled/archived
 - **COMPLETED** - Finished processing
