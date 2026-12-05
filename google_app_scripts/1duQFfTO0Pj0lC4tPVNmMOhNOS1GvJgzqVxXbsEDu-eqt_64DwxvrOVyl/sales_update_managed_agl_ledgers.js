@@ -406,6 +406,27 @@ function sendNonAgl4TransactionNotification(qrCode, contributorName, aglContract
 }
 
 /**
+ * True when a sale row carries a QR code or a price but has NO column G.
+ *
+ * Column G (AGL Ledger URL) is the routing key: BOTH the AGL tokenizer and the
+ * offchain one gate on it, so a blank G means neither claims the row and nothing
+ * ever books it. It is not a degraded state, it is total invisibility.
+ *
+ * Real damage this prevents: "QR Code Sales" rows 534-536 carried $1,377 of
+ * 2026-06-20 sales with a blank G and sat unbooked and unexplained for six
+ * months, while the bags themselves were already marked SOLD.
+ *
+ * Rows with neither a QR code nor a price are empty junk lines and are left
+ * alone - flagging those would bury the real cases.
+ */
+function isEmptyLedgerSaleRow_(qrCode, salePrice, agroverseValue) {
+  if (String(agroverseValue == null ? '' : agroverseValue).trim()) return false;
+  const hasQr = String(qrCode == null ? '' : qrCode).trim() !== '';
+  const hasPrice = String(salePrice == null ? '' : salePrice).trim() !== '';
+  return hasQr || hasPrice;
+}
+
+/**
  * Flag a row the tokenizer could not route, so it can never be mistaken for lag.
  *
  * Every unrouted row used to be a Logger.log + continue: the row stayed on
@@ -427,7 +448,11 @@ function blockRow_(sourceSheet, rowIndex, qrCode, reason, blockedRows) {
   const rowNumber = rowIndex + 1;
   const statusCell = sourceSheet.getRange(rowNumber, TOKENIZED_STATUS_COL + 1);
   const current = statusCell.getValue();
-  if (current === 'ACCOUNTED' || current === 'PROCESSING') {
+  // ACCOUNTED / PROCESSING are terminal for this purpose. BLOCKED is included so a
+  // row that has already been flagged is not re-written and re-alerted on every
+  // hourly run - the flag and its cause in column K are the durable record, and
+  // re-raising them would bury a new block in repeat noise for an old one.
+  if (current === 'ACCOUNTED' || current === 'PROCESSING' || current === BLOCKED_STATUS) {
     Logger.log(`blockRow_: row ${rowNumber} already '${current}'; not overwriting`);
     return reason;
   }
@@ -497,6 +522,14 @@ function processNonAgl4Transactions() {
     const agroverseValue = sourceData[i][AGROVERSE_VALUE_COL];
     const tokenizedStatus = sourceData[i][TOKENIZED_STATUS_COL];
     
+    if ((!tokenizedStatus || tokenizedStatus === '') &&
+        isEmptyLedgerSaleRow_(sourceData[i][QR_CODE_COL], sourceData[i][SALE_PRICE_COL], agroverseValue)) {
+      blockRow_(sourceSheet, i, sourceData[i][QR_CODE_COL],
+        'column G (AGL Ledger URL) is empty - this sale has nowhere to be booked',
+        blockedRows);
+      continue;
+    }
+
     // Check if Column G is not the agl4 contract and Column J is empty.
     // Compare on the *parsed* contract name, not the raw string: a deep-linked
     // agl4 URL (https://agroverse.shop/shipments/agl4/index.html) is handled by
