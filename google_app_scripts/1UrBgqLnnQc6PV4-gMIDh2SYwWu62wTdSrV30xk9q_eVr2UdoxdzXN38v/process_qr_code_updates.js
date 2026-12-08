@@ -81,6 +81,54 @@ const QR_UPDATE_TRACKING_HEADERS = [
 ];
 
 /**
+ * Writes ONE tracking-column value by resolving its header LABEL in row 1,
+ * instead of trusting a positional index.
+ *
+ * Defect this fixes: `appendRow` writes positionally from column A, but
+ * `ensureQrUpdateTrackingHeaders_` appends newly-added canonical headers at the
+ * existing width (column L onward). A 13-item array therefore put
+ * `Guardian Name Updated` / `Buyer Name Updated` into L and M — headed
+ * "Row Number" and "QR Code" — while S and T stayed empty. Resolving the
+ * column from the label each time means the next header we add cannot drift.
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @param {number} rowIndex 1-based sheet row to write
+ * @param {string} label header label to resolve
+ * @param {string} value
+ * @return {boolean} true if a column was found and written
+ */
+function writeQrUpdateTrackingFieldByLabel_(sheet, rowIndex, label, value) {
+  if (!sheet || !rowIndex) return false;
+  ensureQrUpdateTrackingHeaders_(sheet);
+  const lastCol = Math.max(sheet.getLastColumn(), QR_UPDATE_TRACKING_HEADERS.length);
+  const headers = sheet
+    .getRange(1, 1, 1, lastCol)
+    .getValues()[0]
+    .map((h) => (h || '').toString().trim().toLowerCase());
+  const needle = label.toLowerCase();
+  const matches = [];
+  headers.forEach((h, i) => {
+    if (h === needle) matches.push(i);
+  });
+  if (!matches.length) {
+    Logger.log(`Tracking header "${label}" not found; value not written to row ${rowIndex}`);
+    return false;
+  }
+  const idx = matches[0];
+  if (matches.length > 1) {
+    // e.g. legacy 'QR code' (col C) vs canonical 'QR Code' (col M). Writing to the
+    // first match may be wrong; say so loudly rather than silently picking one.
+    Logger.log(
+      `Tracking header "${label}" is ambiguous (columns ${matches
+        .map((m) => m + 1)
+        .join(', ')}); wrote to column ${idx + 1}. Use a unique label.`
+    );
+  }
+  sheet.getRange(rowIndex, idx + 1).setValue(value);
+  return true;
+}
+
+/**
  * Ensures row 1 of the tracking sheet includes Stripe columns (appends I–K if missing).
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
  */
@@ -102,6 +150,9 @@ function ensureQrUpdateTrackingHeaders_(sheet) {
   // any header added after Stripe (e.g. `Guardian Name Updated`) was never appended to a sheet that
   // already had Stripe. Comparing against the full canonical list makes future additions self-healing.
   const missing = QR_UPDATE_TRACKING_HEADERS.filter((h) => !labels.includes(h));
+  // NOTE: headers may be appended here at column L onward while data rows are
+  // appended positionally from column A. Never write a tracking value by array
+  // position for a column defined below — use writeQrUpdateTrackingFieldByLabel_.
   if (!missing.length) return;
   const appendAt = Math.max(lastCol + 1, 9);
   // getRange(row, column, numRows, numColumns) — 3rd/4th args are sizes, not end row/column.
@@ -406,6 +457,11 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
           // Record in tracking sheet (do NOT write column J of Telegram Chat Logs —
           // that column is owned by the TDG scoring script)
           const timestamp = new Date();
+          // A-K are written positionally and have always landed correctly.
+          // Guardian/Buyer Name are deliberately NOT in this array: this array is
+          // appended from column A, while their headers live at S and T, so
+          // including them here put a person's name under the "QR Code" header.
+          // They are addressed by label immediately after the append instead.
           const trackingRow = [
             rowNumber,
             telegramUpdateId,
@@ -417,11 +473,26 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
             'QR Code Update Processor',
             extracted.stripeSessionId || '',
             extracted.shippingProvider || '',
-            extracted.trackingNumber || '',
-            extracted.guardianName || '',
-            extracted.buyerName || ''
+            extracted.trackingNumber || ''
           ];
           trackingSheet.appendRow(trackingRow);
+          const trackingRowIndex = trackingSheet.getLastRow();
+          if (extracted.guardianName) {
+            writeQrUpdateTrackingFieldByLabel_(
+              trackingSheet,
+              trackingRowIndex,
+              'Guardian Name Updated',
+              extracted.guardianName
+            );
+          }
+          if (extracted.buyerName) {
+            writeQrUpdateTrackingFieldByLabel_(
+              trackingSheet,
+              trackingRowIndex,
+              'Buyer Name Updated',
+              extracted.buyerName
+            );
+          }
           
           result.processed++;
           result.details.push({
