@@ -159,6 +159,39 @@ console.log('\n-- sibling extractors keep their existing trim contract --');
   ok(c.extractPlotId(CRLF_VALID) === 'CR-PA-P2', 'extractPlotId trims', c.extractPlotId(CRLF_VALID));
 }
 
+console.log('\n-- non-numeric coordinates are rejected, not passed through --');
+{
+  // KAN-248 item 2: "non-numeric after trim -> N/A". Without this, junk text is
+  // truthy and !== 'N/A', so the gate stamps NEW -- the CRLF defect class again.
+  const cases = ['abc', '--', 'n/a', 'null', 'Infinity', '-Infinity', 'NaN', '12abc', '   '];
+  for (const bad of cases) {
+    const gotLat = extractLatitude_('- Latitude: ' + bad + '\r\n- Longitude: -51.57');
+    ok(gotLat === 'N/A',
+      'non-numeric Latitude ' + JSON.stringify(bad) + ' -> N/A', gotLat);
+  }
+  ok(extractLongitude_('- Longitude: abc\r\n') === 'N/A', 'non-numeric Longitude -> N/A');
+  // The whole point: junk must actually BLOCK the row.
+  ok(sunmintRowStatus_(extractLatitude_('- Latitude: abc'), '-51.57', PHOTO) === 'INVALID',
+    'THE DEFECT: non-numeric Latitude can no longer stamp NEW');
+  ok(sunmintRowStatus_('-3.52', extractLongitude_('- Longitude: xyz'), PHOTO) === 'INVALID',
+    'non-numeric Longitude can no longer stamp NEW');
+  // Numeric strings must survive byte-for-byte -- no reformatting of live ledger values.
+  for (const good of ['-3.522716', '-51.574659', '0', '-0.5', '1e-3', '.5']) {
+    ok(extractLatitude_('- Latitude: ' + good) === good,
+      'numeric ' + JSON.stringify(good) + ' preserved byte-for-byte',
+      extractLatitude_('- Latitude: ' + good));
+  }
+  ok(sunmintRowStatus_(extractLatitude_('- Latitude: -3.52'), '-51.57', PHOTO) === 'NEW',
+    'genuinely valid coords still pass the gate (no over-blocking)');
+
+  // Deliberate trade-off, asserted so the behaviour is intentional not accidental:
+  // DMS notation is NOT parsed; it flags INVALID for a human rather than being
+  // stored as a partial misparse. The pipeline submits decimal degrees.
+  ok(extractLatitude_("- Latitude: -3\u00b030'S") === 'N/A',
+    "DMS input -> N/A (documented trade-off: flag, don't misparse)",
+    extractLatitude_("- Latitude: -3\u00b030'S"));
+}
+
 console.log('\n' + (fails === 0
   ? 'OK (' + passes + ' passed)'
   : 'FAIL (' + passes + ' passed, ' + fails + ' failed)'));

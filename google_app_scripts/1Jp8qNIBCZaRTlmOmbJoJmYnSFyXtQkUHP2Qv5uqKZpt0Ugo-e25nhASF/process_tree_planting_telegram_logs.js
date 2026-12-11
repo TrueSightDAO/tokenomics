@@ -31,19 +31,47 @@ function extractFilenameFromPhotoURL(contributionText) {
 // pass and the row would be stamped NEW with a phantom coordinate. Trimming after
 // the fallback does not help either: '\r'.trim() is '' and '' !== 'N/A', so the
 // gate still passes. Trim first, then treat the empty string as missing.
+// Helper: normalise a raw Latitude/Longitude capture to the canonical 'N/A'
+// sentinel. Blank AND non-numeric both become 'N/A' (KAN-248 item 2).
+//
+// The evidence gate below understands exactly ONE missing-value sentinel: the
+// string 'N/A'. Anything else -- 'abc', '--', 'n/a', 'null', 'Infinity' -- is
+// truthy and !== 'N/A', so it passes the gate and the row is stamped NEW with a
+// phantom coordinate. That is the same defect class as the CRLF bug, one layer
+// further in: the gate is defeated not by an invisible byte but by junk text.
+//
+// Numeric strings are returned byte-for-byte (no reformatting), so existing
+// ledger values do not shift.
+//
+// The check is WHOLE-STRING numeric via Number(), deliberately stricter than
+// parseFloat(): parseFloat('12abc') is 12, so a trailing-junk value would be
+// accepted and then silently mis-read downstream as 12. KAN-248 item 2 says
+// "non-numeric after trim -> N/A", so anything that is not a complete number
+// becomes N/A.
+//
+// Named trade-off: DMS-style input ("-3\u00b030'S") is therefore NOT parsed; it
+// becomes 'N/A' and the row is flagged INVALID for a human. That is intentional --
+// the pipeline submits decimal degrees, and failing loudly beats storing a
+// partial misparse of -3. isFinite (not merely !isNaN) also rejects the literal
+// 'Infinity', which is never a valid coordinate.
+function sunmintCoordOrNA_(raw) {
+  const value = (raw === undefined || raw === null) ? '' : String(raw).trim();
+  if (value === '') return 'N/A';
+  if (!isFinite(Number(value))) return 'N/A';
+  return value;
+}
+
 function extractLatitude_(contributionText) {
   const line = String(contributionText).split('\n').find(l => l.startsWith('- Latitude: '));
   if (line === undefined) return 'N/A';
-  const value = line.replace('- Latitude: ', '').trim();
-  return value === '' ? 'N/A' : value;
+  return sunmintCoordOrNA_(line.replace('- Latitude: ', ''));
 }
 
 // Helper: extract Longitude. Same CRLF/.trim() contract as extractLatitude_.
 function extractLongitude_(contributionText) {
   const line = String(contributionText).split('\n').find(l => l.startsWith('- Longitude: '));
   if (line === undefined) return 'N/A';
-  const value = line.replace('- Longitude: ', '').trim();
-  return value === '' ? 'N/A' : value;
+  return sunmintCoordOrNA_(line.replace('- Longitude: ', ''));
 }
 
 // Helper: the tree-planting evidence gate.
