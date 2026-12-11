@@ -24,6 +24,39 @@ function extractFilenameFromPhotoURL(contributionText) {
   return match ? match[1] : null;
 }
 
+// Helper: extract Latitude. Returns the value, or 'N/A' when absent/blank.
+// The .trim() MUST come BEFORE the 'N/A' fallback. Telegram delivers CRLF, so
+// split('\n') leaves a bare '\r' on the last line: '- Latitude: \r'.replace(...)
+// yields '\r', which is truthy and NOT 'N/A' -- so the evidence gate below would
+// pass and the row would be stamped NEW with a phantom coordinate. Trimming after
+// the fallback does not help either: '\r'.trim() is '' and '' !== 'N/A', so the
+// gate still passes. Trim first, then treat the empty string as missing.
+function extractLatitude_(contributionText) {
+  const line = String(contributionText).split('\n').find(l => l.startsWith('- Latitude: '));
+  if (line === undefined) return 'N/A';
+  const value = line.replace('- Latitude: ', '').trim();
+  return value === '' ? 'N/A' : value;
+}
+
+// Helper: extract Longitude. Same CRLF/.trim() contract as extractLatitude_.
+function extractLongitude_(contributionText) {
+  const line = String(contributionText).split('\n').find(l => l.startsWith('- Longitude: '));
+  if (line === undefined) return 'N/A';
+  const value = line.replace('- Longitude: ', '').trim();
+  return value === '' ? 'N/A' : value;
+}
+
+// Helper: the tree-planting evidence gate.
+// A planting with no latitude, no longitude, or no photo cannot be verified on the
+// map, so it is marked INVALID instead of NEW and never enters trees/index.geojson
+// as a coordinate-less / photo-less tree. Extracted into a function so it is unit
+// testable: while inline it silently accepted '\r' as a valid coordinate.
+function sunmintRowStatus_(latitude, longitude, photoUrl) {
+  return (latitude === 'N/A' || longitude === 'N/A' || photoUrl === 'N/A')
+    ? 'INVALID'
+    : 'NEW';
+}
+
 // Helper: extract Species
 function extractSpecies(contributionText) {
   const match = contributionText.match(/- Species: (.+)$/m);
@@ -504,9 +537,8 @@ function processTelegramLogsLocked_() {
       Logger.log(contributionMade);
 
       // Extract latitude, longitude, species, cost, planting time
-      const lines = contributionMade.split('\n');
-      const latitude = lines.find(l => l.startsWith('- Latitude: '))?.replace('- Latitude: ', '') || 'N/A';
-      const longitude = lines.find(l => l.startsWith('- Longitude: '))?.replace('- Longitude: ', '') || 'N/A';
+      const latitude = extractLatitude_(contributionMade);
+      const longitude = extractLongitude_(contributionMade);
       const species = extractSpecies(contributionMade);
       const cost = extractCost(contributionMade);
       const plantingTime = extractPlantingTime(contributionMade);
@@ -519,9 +551,7 @@ function processTelegramLogsLocked_() {
       // Evidence gate: a planting with no latitude, no longitude, or no photo cannot be
       // verified on the map. Mark it INVALID instead of NEW so it never enters
       // trees/index.geojson as a coordinate-less / photo-less tree.
-      const rowStatus = (latitude === 'N/A' || longitude === 'N/A' || photoUrl === 'N/A')
-        ? 'INVALID'
-        : 'NEW';
+      const rowStatus = sunmintRowStatus_(latitude, longitude, photoUrl);
 
       // Extract public signature
       const publicSignatureMatch = contributionMade.match(/My Digital Signature: ([^\n]+)/);
