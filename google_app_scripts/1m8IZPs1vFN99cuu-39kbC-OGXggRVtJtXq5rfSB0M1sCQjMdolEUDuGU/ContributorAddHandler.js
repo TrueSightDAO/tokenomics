@@ -171,8 +171,28 @@ function processPendingContributorAdds_(opts) {
     const nameLower = String(parsed.name).trim().toLowerCase();
     const emailLower = String(parsed.email).trim().toLowerCase();
     if (nameLower && existingNames[nameLower]) {
+      const existingRow = existingNames[nameLower];
+      // BACKFILL PATH: the contributor is already on the roster, but this event
+      // carries an email the roster is missing (original event arrived without
+      // one, or the row was created by a path that only wrote the name).
+      // Write the email onto the existing row instead of no-op'ing as duplicate.
+      // Never overwrite a non-empty email.
+      if (emailLower && !existingEmails[emailLower]) {
+        const currentEmail = String(
+            contributorsWs.getRange(existingRow, CA_CONTRIBUTORS_EMAIL_COL + 1).getValue() || ''
+        ).trim();
+        if (!currentEmail) {
+          contributorsWs.getRange(existingRow, CA_CONTRIBUTORS_EMAIL_COL + 1).setValue(parsed.email);
+          existingEmails[emailLower] = existingRow;
+          dedupRowBase.status = 'backfilled';
+          dedupRowBase.notes = 'Backfilled email on existing row ' + existingRow + '.';
+          newDedupRows.push(dedupRowToArray_(dedupRowBase));
+          processed++;
+          continue;
+        }
+      }
       dedupRowBase.status = 'duplicate';
-      dedupRowBase.notes = 'Contributor name "' + parsed.name + '" already exists at row ' + existingNames[nameLower] + '.';
+      dedupRowBase.notes = 'Contributor name "' + parsed.name + '" already exists at row ' + existingRow + '.';
       newDedupRows.push(dedupRowToArray_(dedupRowBase));
       continue;
     }
