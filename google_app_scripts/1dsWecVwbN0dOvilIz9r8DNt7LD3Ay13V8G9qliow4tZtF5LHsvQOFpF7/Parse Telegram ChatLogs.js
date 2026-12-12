@@ -46,6 +46,8 @@ const STRIPE_COL_SHIPPING = 13; // M
 const STRIPE_COL_TRACKING = 14; // N
 const STRIPE_COL_QR = 16; // P
 const AGROVERSE_OWNER_EMAIL_COL = 12; // L (1-based for getRange)
+/** Agroverse QR codes column AI 'Buyer Name' — 1-based 35 (0-based 34), the sheet's last column. */
+const AGROVERSE_BUYER_NAME_COL = 35;
 const XAI_API_URL = 'https://api.x.ai/v1/chat/completions';
 
 // Column indices for source sheet
@@ -69,8 +71,12 @@ const DEST_SOLD_BY_COL_INDEX = 15; // Column P — sold by (inventory line for l
 const DEST_CASH_PROCEEDS_COL_INDEX = 16; // Column Q — cash collected by (cash line for ledger scripts)
 /** Column R — remarks (parser audit, Stripe note, etc.) */
 const DEST_REMARKS_COL_INDEX = 17;
-/** A–I (9) + J–R (9) when appending to QR Code Sales */
-const QR_SALES_APPEND_COL_COUNT = 18;
+// Columns S–T: buyer identity (KAN-262). A–R is the original 18-column contract and is left
+// untouched; buyer identity is APPENDED so no existing header or consumer column moves.
+const DEST_BUYER_NAME_COL_INDEX = 18; // Column S — buyer name
+const DEST_BUYER_EMAIL_COL_INDEX = 19; // Column T — buyer email
+/** A–I (9) + J–R (9) + S–T (2) when appending to QR Code Sales */
+const QR_SALES_APPEND_COL_COUNT = 20;
 /** Column J: ledger scripts use empty J for “pending”; IGNORED = parsed, not a sale (skip Grok on rerun). */
 const STATUS_IGNORED = 'IGNORED';
 
@@ -120,17 +126,40 @@ function ensureQrSalesRemarksHeader_(sheet) {
   sheet.getRange(1, DEST_REMARKS_COL_INDEX + 1).setFontWeight('bold');
 }
 
+/**
+ * Columns S–T headers (Buyer Name / Buyer Email) when blank.
+ *
+ * Per-column blank check, not a range check: L–Q are populated on the live sheet, so a shared
+ * range test would either refuse to add S/T or overwrite something. Each cell is only written
+ * when it is genuinely empty.
+ */
+function ensureQrSalesBuyerHeaders_(sheet) {
+  if (!sheet) return;
+  const pairs = [
+    [DEST_BUYER_NAME_COL_INDEX, 'Buyer Name'],
+    [DEST_BUYER_EMAIL_COL_INDEX, 'Buyer Email']
+  ];
+  pairs.forEach(function (pair) {
+    const cell = sheet.getRange(1, pair[0] + 1);
+    const v = cell.getValue();
+    if (v != null && String(v).trim() !== '') return;
+    cell.setValue(pair[1]);
+    cell.setFontWeight('bold');
+  });
+}
+
 function ensureQrSalesAppendHeaders_(sheet) {
   ensureQrSalesExtractedFieldsHeaders_(sheet);
   ensureQrSalesStatusHeader_(sheet);
   ensureQrSalesRemarksHeader_(sheet);
+  ensureQrSalesBuyerHeaders_(sheet);
 }
 
 /**
  * Columns J–R after A–I: J = status (blank for new sales; IGNORED when parser records a non-sale),
  * K blank, L–Q DApp / attribution (O tracking, P sold by, Q cash), R remarks.
  */
-function buildQrSalesRowTail_(statusJ, ownerEmail, stripeSessionId, shippingProvider, trackingNumber, soldBy, cashProceedsCollectedBy, remarksR) {
+function buildQrSalesRowTail_(statusJ, ownerEmail, stripeSessionId, shippingProvider, trackingNumber, soldBy, cashProceedsCollectedBy, remarksR, buyerName, buyerEmail) {
   return [
     (statusJ || '').toString(),
     '',
@@ -140,7 +169,9 @@ function buildQrSalesRowTail_(statusJ, ownerEmail, stripeSessionId, shippingProv
     (trackingNumber || '').toString(),
     (soldBy || '').toString(),
     (cashProceedsCollectedBy || '').toString(),
-    (remarksR || '').toString()
+    (remarksR || '').toString(),
+    (buyerName || '').toString(),
+    (buyerEmail || '').toString()
   ];
 }
 
@@ -189,7 +220,7 @@ function appendIgnoredQrSalesRow_(destinationSheet, telegramUpdateId, telegramMe
     '',
     salesDate || '',
     ''
-  ].concat(buildQrSalesRowTail_(STATUS_IGNORED, '', '', '', '', '', '', remark));
+  ].concat(buildQrSalesRowTail_(STATUS_IGNORED, '', '', '', '', '', '', remark, '', ''));
   if (rowToAppend.length !== QR_SALES_APPEND_COL_COUNT) {
     throw new Error('appendIgnoredQrSalesRow_: expected ' + QR_SALES_APPEND_COL_COUNT + ' columns, got ' + rowToAppend.length);
   }
@@ -645,11 +676,47 @@ function updateStripeCheckoutMetadata(sessionId, trackingNumber, qrCode, shippin
   }
 }
 
+/**
+ * Write the buyer's name onto Agroverse QR codes column AI ('Buyer Name').
+ *
+ * Mirrors process_qr_code_updates.js's BUYER_NAME_COL_DEST (0-based 34 = 1-based 35 = AI). The
+ * live sheet's last column IS AI, so nothing after it can be shifted by this write.
+ * Same defence-in-depth as the owner-email writer: a leaked label line is refused BEFORE any
+ * sheet access, so it fails fast and stays unit-testable.
+ */
+function updateAgroverseQrBuyerName(qrCode, buyerName) {
+  if (!qrCode || !buyerName) return false;
+  if (looksLikeLabelLeak_(buyerName)) {
+    Logger.log(`Refusing to write label-leak into buyer name for QR ${qrCode}: ${buyerName}`);
+    return false;
+  }
+  try {
+    const agroverseSpreadsheet = SpreadsheetApp.openByUrl(AGROVERSE_QR_SHEET_URL);
+    const agroverseSheet = agroverseSpreadsheet.getSheetByName(AGROVERSE_QR_SHEET_NAME);
+    const agroverseData = agroverseSheet.getDataRange().getValues();
+    for (let i = 1; i < agroverseData.length; i++) {
+      if (agroverseData[i][QR_CODE_COL] === qrCode) {
+        agroverseSheet.getRange(i + 1, AGROVERSE_BUYER_NAME_COL).setValue(buyerName);
+        Logger.log(`Updated buyer name for QR ${qrCode} in Agroverse QR codes`);
+        return true;
+      }
+    }
+    Logger.log(`QR ${qrCode} not found in Agroverse QR codes; buyer name not written`);
+    return false;
+  } catch (e) {
+    Logger.log(`Error updating buyer name for QR ${qrCode}: ${e.message}`);
+    return false;
+  }
+}
+
 /** After a verified [SALES EVENT] row is accepted, sync optional DApp fields to the main ledger */
-function applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider) {
+function applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName) {
   if (parseMethod !== 'SALES_EVENT' || !qrCode) return;
   if (ownerEmail) {
     updateAgroverseQrOwnerEmail(qrCode, ownerEmail);
+  }
+  if (buyerName) {
+    updateAgroverseQrBuyerName(qrCode, buyerName);
   }
   if (stripeSessionId) {
     updateStripeCheckoutMetadata(stripeSessionId, trackingNumber, qrCode, shippingProvider);
@@ -671,6 +738,13 @@ function parseSalesEvent(message) {
 
     // Optional fields use matchOptionalSalesField_ so an EMPTY value cannot swallow the next line.
     const ownerEmail = matchOptionalSalesField_(message, 'Owner email');
+    // Buyer identity (KAN-262). 'Buyer:' is accepted as an alias for 'Buyer Name:' because the
+    // label is typed by humans into chat before it reaches this parser.
+    const buyerName =
+      matchOptionalSalesField_(message, 'Buyer Name') || matchOptionalSalesField_(message, 'Buyer');
+    // Buyer Email falls back to Owner email: on a retail sale the bag's owner IS the buyer, so the
+    // same address must not be asked for twice. An explicit Buyer Email always wins.
+    const buyerEmail = matchOptionalSalesField_(message, 'Buyer Email') || ownerEmail;
     const stripeSessionId = matchOptionalSalesField_(message, 'Stripe Session ID');
     const shippingProvider = matchOptionalSalesField_(message, 'Shipping Provider');
     const trackingNumber = matchOptionalSalesField_(message, 'Tracking number');
@@ -687,6 +761,8 @@ function parseSalesEvent(message) {
         salePrice,
         parseMethod: 'SALES_EVENT',
         ownerEmail,
+        buyerName,
+        buyerEmail,
         stripeSessionId,
         shippingProvider,
         trackingNumber,
@@ -1081,6 +1157,8 @@ function parseTelegramChatLogs() {
         salePrice,
         parseMethod,
         ownerEmail,
+        buyerName,
+        buyerEmail,
         stripeSessionId,
         shippingProvider,
         trackingNumber,
@@ -1168,7 +1246,7 @@ function parseTelegramChatLogs() {
       const salesDate = sourceData[i][SALES_DATE_COL] || '';
 
       updateAgroverseQrStatus(qrCode);
-      applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider);
+      applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName);
 
       const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
       const inventoryType = getAgroverseInventoryType(qrCode);
@@ -1183,7 +1261,7 @@ function parseTelegramChatLogs() {
         agroverseValue,
         salesDate,
         inventoryType
-      ].concat(buildQrSalesRowTail_('', ownerEmail, stripeSessionId, shippingProvider, trackingNumber, finalSoldBy, finalCashCollector, ''));
+      ].concat(buildQrSalesRowTail_('', ownerEmail, stripeSessionId, shippingProvider, trackingNumber, finalSoldBy, finalCashCollector, '', buyerName, buyerEmail));
 
       destinationSheet.getRange(destinationSheet.getLastRow() + 1, 1, 1, rowToAppend.length).setValues([rowToAppend]);
 
@@ -1265,6 +1343,8 @@ function processSpecificRow(rowIndex) {
       salePrice,
       parseMethod,
       ownerEmail,
+      buyerName,
+      buyerEmail,
       stripeSessionId,
       shippingProvider,
       trackingNumber,
@@ -1348,7 +1428,7 @@ function processSpecificRow(rowIndex) {
     const salesDate = sourceData[0][SALES_DATE_COL] || '';
 
     updateAgroverseQrStatus(qrCode);
-    applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider);
+    applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName);
 
     const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
     const inventoryType = getAgroverseInventoryType(qrCode);
@@ -1363,7 +1443,7 @@ function processSpecificRow(rowIndex) {
       agroverseValue,
       salesDate,
       inventoryType
-    ].concat(buildQrSalesRowTail_('', ownerEmail, stripeSessionId, shippingProvider, trackingNumber, finalSoldBy, finalCashCollector, ''));
+    ].concat(buildQrSalesRowTail_('', ownerEmail, stripeSessionId, shippingProvider, trackingNumber, finalSoldBy, finalCashCollector, '', buyerName, buyerEmail));
 
     destinationSheet.getRange(destinationSheet.getLastRow() + 1, 1, 1, rowToAppend.length).setValues([rowToAppend]);
 
