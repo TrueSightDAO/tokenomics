@@ -64,6 +64,20 @@ const BUYER_NAME_COL_DEST = 34; // Column AI (Buyer Name)
 // this value must never be inferred from -- or defaulted to -- the owner address.
 const TREE_GUARDIAN_EMAIL_COL_DEST = 35; // Column AJ (Tree Guardian Email)
 
+// --- KAN-239 ownership guard -------------------------------------------------
+// Governor instruction 2026-12-13: "Guard it. Only governor can override."
+//
+// This GAS cannot see the CALLER's identity (it is driven from cron over the
+// Telegram chat log; Session.getActiveUser() here is the script owner, not the
+// buyer). So the OWNER check lives in Edgar
+// (validators.qr_update_ownership_gate). This file is the defence-in-depth
+// layer for the two rules Edgar cannot enforce once a payload is forwarded:
+//   1. never clobber an existing value without an explicit override, and
+//   2. never write a guardian onto a row with no Owner Email.
+// Overrides are only honoured for an allowlisted signer named in the event.
+const GUARDIAN_OVERRIDE_SIGNERS = ['admin@truesight.me', 'sophia@truesight.me'];
+const GUARDIAN_OVERRIDE_LABEL = 'Guardian Override Signer';
+
 // Event marker
 const EVENT_MARKER = '[QR CODE UPDATE EVENT]';
 
@@ -139,6 +153,129 @@ function writeQrUpdateTrackingFieldByLabel_(sheet, rowIndex, label, value) {
  * Ensures row 1 of the tracking sheet includes Stripe columns (appends I–K if missing).
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
  */
+/**
+ * Resolve a header label on row 1 to its 1-based column index, or 0 if absent.
+ * Pinning by LABEL (not a hard-coded index) means inserting a column cannot
+ * silently move the guard onto a different field.
+ */
+function resolveHeaderColumn_(sheet, label) {
+  if (!sheet) return 0;
+  const lastCol = sheet.getLastColumn();
+  if (!lastCol) return 0;
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const needle = String(label || '').trim().toLowerCase();
+  for (let i = 0; i < headers.length; i++) {
+    if (String(headers[i] || '').trim().toLowerCase() === needle) return i + 1;
+  }
+  return 0;
+}
+
+/**
+ * Pure KAN-239 write decision -- no sheet access, so it is testable.
+ *
+ * @param {*} ownerValue      current Owner Email (col L)
+ * @param {*} existingValue   current value of the guarded cell
+ * @param {*} nextValue       value being written
+ * @param {*} overrideSigner  signer named in the event's override line
+ * @param {boolean} requireOwner  false only for the Owner Email cell itself
+ * @return {{allowed:boolean, reason:(string|undefined), overridden:boolean}}
+ */
+function decideGuardianWrite_(ownerValue, existingValue, nextValue, overrideSigner, requireOwner) {
+  const owner = String(ownerValue == null ? '' : ownerValue).trim();
+  const existing = String(existingValue == null ? '' : existingValue).trim();
+  const next = String(nextValue == null ? '' : nextValue).trim();
+
+  // Rule 1: an unowned row has nobody who can authorise a guardian change.
+  // Skipped for the Owner Email cell itself -- writing that cell is HOW
+  // ownership is established (the KAN-238 claim flow), so requiring an owner
+  // there would deadlock claiming.
+  if (requireOwner !== false && !owner) {
+    return {
+      allowed: false,
+      reason: 'no Owner Email recorded; guardian cannot be set until the tree is linked to an owner'
+    };
+  }
+
+  // Rule 2: never clobber an existing, different value without an allowlisted override.
+  if (existing && existing !== next) {
+    const signer = String(overrideSigner == null ? '' : overrideSigner).trim().toLowerCase();
+    const allow = GUARDIAN_OVERRIDE_SIGNERS.map(function (e) {
+      return String(e).toLowerCase();
+    });
+    if (!signer || allow.indexOf(signer) === -1) {
+      return {
+        allowed: false,
+        reason: 'already holds "' + existing + '"; a governor/admin override is required to change it'
+      };
+    }
+    return { allowed: true, overridden: true, priorValue: existing, signer: signer };
+  }
+
+  return { allowed: true, overridden: false };
+}
+
+/** Reads the guarded cell + Owner Email, then applies decideGuardianWrite_. */
+function guardianWriteGuard_(sheet, rowIndex, label, nextValue, overrideSigner, opts) {
+  const col = resolveHeaderColumn_(sheet, label);
+  if (!col) {
+    return { allowed: false, reason: 'header "' + label + '" not found; refusing to guess a column' };
+  }
+  const ownerCol = resolveHeaderColumn_(sheet, 'Owner Email');
+  const ownerValue = ownerCol ? sheet.getRange(rowIndex, ownerCol).getValue() : '';
+  const existingValue = sheet.getRange(rowIndex, col).getValue();
+  const requireOwner = !(opts && opts.requireOwner === false);
+  const decision = decideGuardianWrite_(ownerValue, existingValue, nextValue, overrideSigner, requireOwner);
+  decision.col = col;
+  return decision;
+}
+
+/**
+ * Single-cell, header-pinned guarded write. Returns true only if a write happened.
+ */
+function guardedGuardianWrite_(sheet, rowIndex, label, value, overrideSigner, qrCode, opts) {
+  const verdict = guardianWriteGuard_(sheet, rowIndex, label, value, overrideSigner, opts);
+  if (!verdict.allowed) {
+    Logger.log(
+      'Row ' + rowIndex + ': REFUSED write of ' + label + ' for QR code "' + qrCode + '" -- ' + verdict.reason
+    );
+    return false;
+  }
+  if (verdict.overridden) {
+    Logger.log(
+      'OVERRIDE: ' + label + ' on row ' + rowIndex + ' changed from "' + verdict.priorValue +
+        '" to "' + value + '" by ' + verdict.signer
+    );
+  }
+  sheet.getRange(rowIndex, verdict.col).setValue(value);
+  Logger.log(
+    'Row ' + rowIndex + ': Updated ' + label + ' for QR code "' + qrCode + '" to "' + value +
+      '" (col ' + verdict.col + ')'
+  );
+  return true;
+}
+
+/** Read-only self-check: run from the GAS editor after deploy. Writes nothing. */
+function testGuardianWriteGuard_() {
+  const cases = [
+    ['owner set, empty cell',                        'b@x.com', '',        'Kid',   null,                  true,  true],
+    ['owner set, same value (idempotent)',           'b@x.com', 'Kid',     'Kid',   null,                  true,  true],
+    ['owner set, different, no override',            'b@x.com', 'Kid',     'Other', null,                  true,  false],
+    ['owner set, different, governor override',      'b@x.com', 'Kid',     'Other', 'admin@truesight.me',  true,  true],
+    ['owner set, different, NON-allowlisted signer', 'b@x.com', 'Kid',     'Other', 'attacker@evil.com',   true,  false],
+    ['no owner, guardian write refused',             '',        '',        'Kid',   null,                  true,  false],
+    ['no owner, Owner Email cell itself (claim)',    '',        '',        'b@x.com', null,                false, true],
+    ['no owner, cannot overwrite existing owner',    '',        'old@x.com','new@x.com', null,              false, false]
+  ];
+  let pass = 0;
+  cases.forEach(function (c) {
+    const d = decideGuardianWrite_(c[1], c[2], c[3], c[4], c[5]);
+    const ok = d.allowed === c[6];
+    if (ok) pass++;
+    Logger.log((ok ? 'PASS' : 'FAIL') + ' -- ' + c[0] + ' => allowed=' + d.allowed + (d.reason ? ' (' + d.reason + ')' : ''));
+  });
+  Logger.log('guardian write guard: ' + pass + '/' + cases.length + ' passed');
+}
+
 function ensureQrUpdateTrackingHeaders_(sheet) {
   if (!sheet) return;
   const lastCol = sheet.getLastColumn();
@@ -433,10 +570,17 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
         }
 
         if (extracted.email) {
-          // Update email (Column L, index 11)
-          destSheet.getRange(qrCodeRowIndex, EMAIL_COL_DEST + 1).setValue(extracted.email);
-          Logger.log(`Row ${rowNumber}: Updated email for QR code "${extracted.qrCode}" to "${extracted.email}"`);
-          updatesMade = true;
+          // Column L -- the ownership anchor. Guarded too: it may be SET on an
+          // unowned row (that is how KAN-238 claiming establishes ownership), but an
+          // existing owner can only be replaced by an allowlisted override signer.
+          if (
+            guardedGuardianWrite_(
+              destSheet, qrCodeRowIndex, 'Owner Email', extracted.email,
+              extracted.guardianOverrideSigner, extracted.qrCode, { requireOwner: false }
+            )
+          ) {
+            updatesMade = true;
+          }
         }
 
         if (extracted.member) {
@@ -447,10 +591,16 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
         }
 
         if (extracted.guardianName) {
-          // Update tree guardian name (Column AD, index 29)
-          destSheet.getRange(qrCodeRowIndex, GUARDIAN_NAME_COL_DEST + 1).setValue(extracted.guardianName);
-          Logger.log(`Row ${rowNumber}: Updated tree guardian name for QR code "${extracted.qrCode}" to "${extracted.guardianName}"`);
-          updatesMade = true;
+          // Column AD -- KAN-239: owner-only, and never overwrite an existing name.
+          // Header-pinned by LABEL inside the guard, not by GUARDIAN_NAME_COL_DEST.
+          if (
+            guardedGuardianWrite_(
+              destSheet, qrCodeRowIndex, 'Tree Guardian Name', extracted.guardianName,
+              extracted.guardianOverrideSigner, extracted.qrCode
+            )
+          ) {
+            updatesMade = true;
+          }
         }
 
         if (extracted.buyerName) {
@@ -461,11 +611,16 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
         }
 
         if (extracted.guardianEmail) {
-          // Update tree guardian email (Column AJ, index 35). Single-cell, header-pinned write --
-          // never inferred from, and never allowed to overwrite, Owner Email in column L.
-          destSheet.getRange(qrCodeRowIndex, TREE_GUARDIAN_EMAIL_COL_DEST + 1).setValue(extracted.guardianEmail);
-          Logger.log(`Row ${rowNumber}: Updated tree guardian email for QR code "${extracted.qrCode}" to "${extracted.guardianEmail}"`);
-          updatesMade = true;
+          // Column AJ -- single-cell, header-pinned, same KAN-239 guard as col AD.
+          // Never inferred from, and never allowed to overwrite, Owner Email in col L.
+          if (
+            guardedGuardianWrite_(
+              destSheet, qrCodeRowIndex, 'Tree Guardian Email', extracted.guardianEmail,
+              extracted.guardianOverrideSigner, extracted.qrCode
+            )
+          ) {
+            updatesMade = true;
+          }
         }
 
         if (updatesMade) {
@@ -689,6 +844,7 @@ function extractQrCodeUpdateInfo(message) {
     guardianName: null,
     buyerName: null,
     guardianEmail: null,
+    guardianOverrideSigner: null,
     hasStripeUpdate: false,
     stripeSessionId: null,
     shippingProvider: null,
@@ -754,6 +910,16 @@ function extractQrCodeUpdateInfo(message) {
           );
         }
       }
+    }
+
+    // Extract Guardian Override Signer (optional) -- governor/admin escape hatch.
+    // Honoured only for an address in GUARDIAN_OVERRIDE_SIGNERS; anyone else's
+    // override line is recorded but has no effect.
+    const overrideMatch = message.match(
+      new RegExp('-\\s+' + GUARDIAN_OVERRIDE_LABEL + ':\\s*([^\\n]+)', 'i')
+    );
+    if (overrideMatch) {
+      result.guardianOverrideSigner = overrideMatch[1].trim();
     }
 
       // Extract New Status (optional)
