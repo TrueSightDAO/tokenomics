@@ -57,6 +57,12 @@ const STRIPE_SESSION_COL_DEST = 25; // Column Z (Stripe Session ID)
 // +1, so the value here is 34, not 35. KAN-184 specified 35, which would have written AJ and left
 // AI empty — verified against live Agroverse QR codes!A1:AI1 (AI1 = 'Buyer Name', last column).
 const BUYER_NAME_COL_DEST = 34; // Column AI (Buyer Name)
+// Column AJ (1-based 36) = 'Tree Guardian Email' -- added to the live sheet 2026-12-12
+// (gid 472328231, grid 35 -> 36 cols). Same 0-BASED/+1 convention as AI above: 35 here, not 36.
+// This is the address that RECEIVES the tree-guardian notification; Owner Email (col L) is who
+// BOUGHT the bag. They are frequently different people (a parent buys, a child is guardian), so
+// this value must never be inferred from -- or defaulted to -- the owner address.
+const TREE_GUARDIAN_EMAIL_COL_DEST = 35; // Column AJ (Tree Guardian Email)
 
 // Event marker
 const EVENT_MARKER = '[QR CODE UPDATE EVENT]';
@@ -77,7 +83,8 @@ const QR_UPDATE_TRACKING_HEADERS = [
   'Shipping Provider',
   'Tracking Number',
   'Guardian Name Updated',
-  'Buyer Name Updated'
+  'Buyer Name Updated',
+  'Tree Guardian Email Updated'
 ];
 
 /**
@@ -453,6 +460,14 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
           updatesMade = true;
         }
 
+        if (extracted.guardianEmail) {
+          // Update tree guardian email (Column AJ, index 35). Single-cell, header-pinned write --
+          // never inferred from, and never allowed to overwrite, Owner Email in column L.
+          destSheet.getRange(qrCodeRowIndex, TREE_GUARDIAN_EMAIL_COL_DEST + 1).setValue(extracted.guardianEmail);
+          Logger.log(`Row ${rowNumber}: Updated tree guardian email for QR code "${extracted.qrCode}" to "${extracted.guardianEmail}"`);
+          updatesMade = true;
+        }
+
         if (updatesMade) {
           // Record in tracking sheet (do NOT write column J of Telegram Chat Logs —
           // that column is owned by the TDG scoring script)
@@ -491,6 +506,14 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
               trackingRowIndex,
               'Buyer Name Updated',
               extracted.buyerName
+            );
+          }
+          if (extracted.guardianEmail) {
+            writeQrUpdateTrackingFieldByLabel_(
+              trackingSheet,
+              trackingRowIndex,
+              'Tree Guardian Email Updated',
+              extracted.guardianEmail
             );
           }
           
@@ -540,6 +563,7 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
  * - New Status: <status> (optional)
  * - New Email: <email> (optional)
  * - Tree Guardian Name: <name> (optional — name printed on the SunMint certificate; goes to col AD)
+ * - Tree Guardian Email: <email> (optional — address the guardian notification goes to; col AJ)
  * - Stripe Session ID: <session or empty to unlink> (optional block — include all three lines below to apply)
  * - Shipping Provider: <text> (optional, same block)
  * - Tracking Number: <text> (optional, same block)
@@ -548,7 +572,7 @@ function processQrCodeUpdatesFromTelegramChatLogs() {
  * --------
  * 
  * @param {string} message The message text from Telegram Chat Logs
- * @return {Object} Extracted information {qrCode, member, status, email, guardianName, hasStripeUpdate, stripeSessionId, shippingProvider, trackingNumber}
+ * @return {Object} Extracted information {qrCode, member, status, email, guardianName, guardianEmail, buyerName, hasStripeUpdate, stripeSessionId, shippingProvider, trackingNumber}
  */
 function normalizeStripeUpdateField_(raw) {
   const v = (raw || '').toString().trim();
@@ -664,6 +688,7 @@ function extractQrCodeUpdateInfo(message) {
     email: null,
     guardianName: null,
     buyerName: null,
+    guardianEmail: null,
     hasStripeUpdate: false,
     stripeSessionId: null,
     shippingProvider: null,
@@ -708,6 +733,26 @@ function extractQrCodeUpdateInfo(message) {
       const buyerValue = buyerMatch[1].trim();
       if (buyerValue && !/^--\s*no change\s*--$/i.test(buyerValue)) {
         result.buyerName = buyerValue;
+      }
+    }
+
+    // Extract Tree Guardian Email (optional) -> Column AJ.
+    // Distinct from Owner Email (col L): this is the address the guardian notification is sent to.
+    // Same '-- No change --' convention as the two name fields, so a client can always emit the
+    // line without clearing a stored address. Format is validated here rather than mid-write: a
+    // malformed address must be REJECTED (left null) rather than written into the sheet and then
+    // silently fail every future send -- a broken record that looks populated is worse than blank.
+    const guardianEmailMatch = message.match(/-\s+Tree Guardian Email:\s*([^\n]+)/i);
+    if (guardianEmailMatch) {
+      const guardianEmailValue = guardianEmailMatch[1].trim();
+      if (guardianEmailValue && !/^--\s*no change\s*--$/i.test(guardianEmailValue)) {
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guardianEmailValue)) {
+          result.guardianEmail = guardianEmailValue;
+        } else {
+          Logger.log(
+            `Ignoring malformed Tree Guardian Email "${guardianEmailValue}" (not an email address); column AJ left unchanged`
+          );
+        }
       }
     }
 
