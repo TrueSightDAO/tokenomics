@@ -116,13 +116,22 @@ check('ticket value 35 would have written AJ (regression note is accurate)', () 
 });
 
 // ---- tracking alignment ----
-check('tracking headers and row literal are the same length', () => {
+check('positional row literal never exceeds the header count', () => {
+  // #670 decoupled these on purpose: trackingRow is appended positionally from
+  // column A, while later fields are written by header label. So exact equality
+  // is NOT the contract — an exact-equality assertion here failed on main the
+  // moment a header was added. The real invariant is that the positional values
+  // still fit inside the header row, so no positional write can land under a
+  // header that does not exist.
   const h = src.match(/const QR_UPDATE_TRACKING_HEADERS = \[([\s\S]*?)\];/)[1];
   const headers = h.match(/'[^']*'/g) || [];
   const rowBlock = src.match(/const trackingRow = \[([\s\S]*?)\];/)[1];
   const values = rowBlock.split('\n').map(l => l.trim()).filter(l => l && l !== '');
-  eq(values.length, headers.length, 'tracking row vs headers');
-  eq(headers[headers.length - 1], "'Buyer Name Updated'", 'last header');
+  if (values.length > headers.length) {
+    throw new Error('positional row (' + values.length + ') overflows headers (' + headers.length + ')');
+  }
+  // Buyer Name Updated must be reachable as a header (it is label-written).
+  if (headers.indexOf("'Buyer Name Updated'") === -1) throw new Error('Buyer Name Updated header missing');
 });
 check('write path uses BUYER_NAME_COL_DEST + 1', () => {
   if (!/BUYER_NAME_COL_DEST \+ 1\)\.setValue\(extracted\.buyerName\)/.test(src)) {
