@@ -38,10 +38,22 @@ const body = [
   extractFn(PARSE_SRC, 'looksLikeLabelLeak_'),
   extractFn(PARSE_SRC, 'matchOptionalSalesField_'),
   extractFn(PARSE_SRC, 'updateAgroverseQrOwnerEmail'),
+  extractFn(PARSE_SRC, 'updateAgroverseQrBuyerName'),
+  extractFn(PARSE_SRC, 'applySalesEventLedgerFields'),
   extractFn(RSV_SRC, 'rsvParseField_')
 ].join('\n\n');
 vm.runInContext(body, ctx);
 const run = (expr) => vm.runInContext(expr, ctx);
+
+// ---- spies: prove write-if-supplied reaches (or does not reach) each updater ----
+ctx.__calls = [];
+vm.runInContext([
+  'var __owner = updateAgroverseQrOwnerEmail;',
+  'var __buyer = updateAgroverseQrBuyerName;',
+  'updateAgroverseQrOwnerEmail = function (q, e) { __calls.push("owner:" + (e || "")); return __owner(q, e); };',
+  'updateAgroverseQrBuyerName = function (q, n) { __calls.push("buyer:" + (n || "")); return __buyer(q, n); };',
+  'if (typeof updateStripeCheckoutMetadata !== "function") { updateStripeCheckoutMetadata = function () {}; }'
+].join('\n'), ctx);
 
 let fails = 0, passes = 0;
 function ok(cond, name, extra) {
@@ -108,6 +120,69 @@ ok(run("looksLikeLabelLeak_('Cynde Nozawa Watson')") === false, 'guardian name i
 console.log('\n=== 5) write site refuses a leak (fails before touching the sheet) ===');
 ok(run("updateAgroverseQrOwnerEmail('2024PAULO_20251012','- Stripe Session ID:')") === false,
    'refuses to write "- Stripe Session ID:"');
+
+console.log('\n=== 6) KAN-261 - Buyer Name is optional AND write-if-supplied ===');
+// 'Buyer Name:' is the canonical label; 'Buyer:' is the human shorthand typed into chat.
+// The buyer line is injected BEFORE the next label so the "empty field swallows the next
+// label" bug would be caught here if it ever came back on this label too.
+ctx.NAMED = REAL.replace('- Owner email: ', '- Owner email: ' + '\n- Buyer Name: Cynde Nozawa Watson ');
+ctx.SHORTHAND = REAL.replace('- Owner email: ', '- Owner email: ' + '\n- Buyer: Cynde Nozawa Watson ');
+ok(run("matchOptionalSalesField_(NAMED,'Buyer Name')") === 'Cynde Nozawa Watson',
+   'Buyer Name parses', run("matchOptionalSalesField_(NAMED,'Buyer Name')"));
+ok(run("matchOptionalSalesField_(SHORTHAND,'Buyer')") === 'Cynde Nozawa Watson',
+   "'Buyer:' shorthand parses", run("matchOptionalSalesField_(SHORTHAND,'Buyer')"));
+// The alias must NOT hijack the canonical label: '- Buyer Name:' is not a '- Buyer:' line.
+ok(run("matchOptionalSalesField_(NAMED,'Buyer')") === '',
+   "'Buyer' does not capture a 'Buyer Name:' line", run("matchOptionalSalesField_(NAMED,'Buyer')"));
+// Absent / empty / (none) all normalise to '' so nothing is written.
+ok(run("matchOptionalSalesField_(REAL,'Buyer Name')") === '',
+   'absent Buyer Name -> "" (never clears a stored name)', run("matchOptionalSalesField_(REAL,'Buyer Name')"));
+ctx.NONE_BUYER = REAL.replace('- Owner email: ', '- Owner email: ' + '\n- Buyer Name: (none)');
+ok(run("matchOptionalSalesField_(NONE_BUYER,'Buyer Name')") === '', '"(none)" -> ""',
+   run("matchOptionalSalesField_(NONE_BUYER,'Buyer Name')"));
+ctx.EMPTY_BUYER = REAL.replace('- Owner email: ', '- Owner email: ' + '\n- Buyer Name: ');
+ok(run("matchOptionalSalesField_(EMPTY_BUYER,'Buyer Name')") === '',
+   'empty Buyer Name must NOT capture the next label', run("matchOptionalSalesField_(EMPTY_BUYER,'Buyer Name')"));
+ok(run("looksLikeLabelLeak_('- Buyer Email:')") === true, 'flags "- Buyer Email:" leak');
+ok(run("looksLikeLabelLeak_('Cynde Nozawa Watson')") === false, 'a real buyer name is not a leak');
+ok(run('looksLikeLabelLeak_("")') === false, 'empty name is not a leak');
+
+console.log('\n=== 7) Buyer Name write site refuses a leak + refuses blank (no sheet access) ===');
+ok(run("updateAgroverseQrBuyerName('2024PAULO_20251012','- Buyer Email:')") === false,
+   'refuses to write "- Buyer Email:" into AI');
+ok(run("updateAgroverseQrBuyerName('2024PAULO_20251012','')") === false,
+   'refuses to write a blank name into AI');
+ok(run("updateAgroverseQrBuyerName('','Cynde Nozawa Watson')") === false,
+   'no QR code -> no write');
+
+console.log('\n=== 8) the two destination columns are pinned ===');
+function colLetter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+let mCol = PARSE_SRC.match(/const AGROVERSE_BUYER_NAME_COL\s*=\s*(\d+)/);
+ok(!!mCol && Number(mCol[1]) === 35, 'AGROVERSE_BUYER_NAME_COL = 35', mCol && mCol[1]);
+ok(!!mCol && colLetter(Number(mCol[1])) === 'AI', 'Buyer Name resolves to column AI', mCol && colLetter(Number(mCol[1])));
+mCol = PARSE_SRC.match(/const AGROVERSE_OWNER_EMAIL_COL\s*=\s*(\d+)/);
+ok(!!mCol && colLetter(Number(mCol[1])) === 'L', 'Owner email resolves to column L', mCol && colLetter(Number(mCol[1])));
+
+console.log('\n=== 9) BOTH omitted -> NEITHER cell is written (the KAN-261 contract) ===');
+function callsReset() { ctx.__calls.length = 0; }
+callsReset();
+run("applySalesEventLedgerFields('2024PAULO_20251012','SALES_EVENT','','','','','')");
+ok(ctx.__calls.length === 0, 'both omitted -> no write to L and no write to AI', ctx.__calls);
+callsReset();
+run("applySalesEventLedgerFields('2024PAULO_20251012','SALES_EVENT','','','','','Cynde Nozawa Watson')");
+ok(JSON.stringify(ctx.__calls) === JSON.stringify(['buyer:Cynde Nozawa Watson']),
+   'name only -> ONLY Buyer Name (AI) written', ctx.__calls);
+callsReset();
+run("applySalesEventLedgerFields('2024PAULO_20251012','SALES_EVENT','buyer@example.com','','','','')");
+ok(JSON.stringify(ctx.__calls) === JSON.stringify(['owner:buyer@example.com']),
+   'email only -> ONLY Owner email (L) written', ctx.__calls);
+callsReset();
+run("applySalesEventLedgerFields('2024PAULO_20251012','SALES_EVENT','buyer@example.com','','','','Cynde Nozawa Watson')");
+ok(JSON.stringify(ctx.__calls) === JSON.stringify(['owner:buyer@example.com', 'buyer:Cynde Nozawa Watson']),
+   'both supplied -> both written', ctx.__calls);
+callsReset();
+run("applySalesEventLedgerFields('2024PAULO_20251012','PURCHASE','a@b.com','','','','Someone')");
+ok(ctx.__calls.length === 0, 'non-SALES_EVENT parseMethod writes nothing', ctx.__calls);
 
 console.log('\n' + (fails === 0
   ? 'ALL ' + passes + ' TESTS PASSED'
