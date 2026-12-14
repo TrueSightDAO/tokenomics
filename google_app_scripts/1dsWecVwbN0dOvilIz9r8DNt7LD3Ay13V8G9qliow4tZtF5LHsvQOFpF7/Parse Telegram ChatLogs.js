@@ -710,10 +710,15 @@ function updateAgroverseQrBuyerName(qrCode, buyerName) {
 }
 
 /** After a verified [SALES EVENT] row is accepted, sync optional DApp fields to the main ledger */
-function applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName) {
+function applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName, buyerEmail) {
   if (parseMethod !== 'SALES_EVENT' || !qrCode) return;
-  if (ownerEmail) {
-    updateAgroverseQrOwnerEmail(qrCode, ownerEmail);
+  // KAN-275: explicit Owner email always wins; otherwise the RESOLVED buyer email becomes the
+  // holder, because a sale transfers the bag. On a cash sale the '- Owner email:' line is often
+  // blank while a buyer address WAS supplied, and without this the bag's record silently keeps
+  // the seller. Both legs keep the looksLikeLabelLeak_ guard inside updateAgroverseQrOwnerEmail.
+  const resolvedHolderEmail = ownerEmail || buyerEmail;
+  if (resolvedHolderEmail) {
+    updateAgroverseQrOwnerEmail(qrCode, resolvedHolderEmail);
   }
   if (buyerName) {
     updateAgroverseQrBuyerName(qrCode, buyerName);
@@ -1246,7 +1251,7 @@ function parseTelegramChatLogs() {
       const salesDate = sourceData[i][SALES_DATE_COL] || '';
 
       updateAgroverseQrStatus(qrCode);
-      applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName);
+      applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName, buyerEmail);
 
       const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
       const inventoryType = getAgroverseInventoryType(qrCode);
@@ -1428,7 +1433,7 @@ function processSpecificRow(rowIndex) {
     const salesDate = sourceData[0][SALES_DATE_COL] || '';
 
     updateAgroverseQrStatus(qrCode);
-    applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName);
+    applySalesEventLedgerFields(qrCode, parseMethod, ownerEmail, stripeSessionId, trackingNumber, shippingProvider, buyerName, buyerEmail);
 
     const agroverseValue = getAgroverseQrLedgerUrl_(qrCode);
     const inventoryType = getAgroverseInventoryType(qrCode);
