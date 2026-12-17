@@ -504,9 +504,18 @@ function processTelegramLogsLocked_() {
       Logger.log(contributionMade);
 
       // Extract latitude, longitude, species, cost, planting time
-      const lines = contributionMade.split('\n');
-      const latitude = lines.find(l => l.startsWith('- Latitude: '))?.replace('- Latitude: ', '') || 'N/A';
-      const longitude = lines.find(l => l.startsWith('- Longitude: '))?.replace('- Longitude: ', '') || 'N/A';
+      // Contribution Made is stored with \r\n separators: split on \r?\n and trim,
+      // else a blank "- Latitude: " line yields "\r" (truthy) and slips past the
+      // evidence gate below as NEW with an invisible CR (registry row 1406,
+      // 2026-12-17). A non-numeric coordinate is treated as missing too.
+      const lines = contributionMade.split(/\r?\n/);
+      const coordField_ = (label) => {
+        const line = lines.find(l => l.startsWith('- ' + label + ':'));
+        const v = line ? line.slice(('- ' + label + ':').length).trim() : '';
+        return (v !== '' && isFinite(Number(v))) ? v : 'N/A';
+      };
+      const latitude = coordField_('Latitude');
+      const longitude = coordField_('Longitude');
       const species = extractSpecies(contributionMade);
       const cost = extractCost(contributionMade);
       const plantingTime = extractPlantingTime(contributionMade);
