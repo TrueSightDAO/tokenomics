@@ -85,6 +85,37 @@ const TPL_TRANSFER_CURRENCY = 'USD';                                    // cash 
 const TPL_CURRENCIES_TAB = 'Currencies';   // PR5.3a/b (Q7v5) - the master price tab on the MAIN DAO ledger
 const TPL_TREE_CHARGE_COL = 20;            // Column U - the per-tree INFRA charge (Q7v5: dedicated column, NOT col B retail/AUM, NOT SunMint col P farm cost)
 const TPL_SUNMINT_CONTRIBUTOR_NAME_COL = 9; // Column J - Contributor Name (plan 1.7 match key; PR3's SUNMINT_CONTRIBUTOR_NAME_COL)
+const TPL_SUNMINT_CONTRIBUTION_COL = 5;     // Column F - the original [TREE PLANTING EVENT] payload
+const TPL_SUNMINT_SUBMISSION_SOURCE_COL = 20; // Column U - Submission Source (when populated)
+// CFR program account (Gary Teh, 2026-12-19 - "option C"): CFR plantings carry no verified contributor
+// (col J blank / 'Unknown'), so the pool lookup used to fall back to the GOVERNOR's name, never found
+// the settled pool, and booked the reimbursement cash legs under the governor. A CFR-origin tree now
+// resolves to this named account - the holder its payout and planting accrual are booked under.
+// MUST match FPE_CFR_PROGRAM_ACCOUNT and RECON_CFR_PROGRAM_ACCOUNT.
+const TPL_CFR_PROGRAM_ACCOUNT = 'CFR Anapu Farmer Payouts';
+const TPL_CFR_ORIGIN_HOST = 'cfr.truesight.me';
+
+/** Host of a Submission Source value ('' when none). */
+function tplSourceHost_(src) {
+  const s = String(src || '').trim();
+  if (!s) return '';
+  const hm = s.match(/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/([^\/\s?#]+)/);
+  return (hm ? hm[1] : s.split('/')[0]).toLowerCase().replace(/:\d+$/, '');
+}
+
+/** True when a SunMint row came from the cfr.truesight.me form (col U, else the col F payload). */
+function tplIsCfrSunmintRow_(sunmintRow) {
+  if (!sunmintRow) return false;
+  if (tplSourceHost_(sunmintRow[TPL_SUNMINT_SUBMISSION_SOURCE_COL]) === TPL_CFR_ORIGIN_HOST) return true;
+  const m = String(sunmintRow[TPL_SUNMINT_CONTRIBUTION_COL] || '').match(/^- Submission Source:\s*(\S+)/m);
+  return !!m && tplSourceHost_(m[1]) === TPL_CFR_ORIGIN_HOST;
+}
+
+/** The farmer-side ledger holder for a SunMint row: the CFR program account, else col J. */
+function tplFarmerForSunmintRow_(sunmintRow) {
+  if (tplIsCfrSunmintRow_(sunmintRow)) return TPL_CFR_PROGRAM_ACCOUNT;
+  return String((sunmintRow && sunmintRow[TPL_SUNMINT_CONTRIBUTOR_NAME_COL]) || '').trim();
+}
 
 // ----- PR6 (plan 1.6): plot-level link path -----
 // A governor may link a sold QR to a PLOT (many trees' worth of supply) instead of a single tree
@@ -1079,7 +1110,7 @@ function processTreePlantingLinksFromTelegramChatLogs() {
       sunmintSheet.getRange(sunmintRowIndex, TPL_SUNMINT_LINKED_AT_COL + 1).setValue(new Date().toISOString());
 
       // 3. Ledger fulfillment (transactionsUrl already resolved + validated above, before any writes).
-      const ledgerBooked = appendTreePlantingLedgerFulfillment_(transactionsUrl, message, contributorName, ledgerUrl, sunmintRow[TPL_SUNMINT_CONTRIBUTOR_NAME_COL], treeCharge);
+      const ledgerBooked = appendTreePlantingLedgerFulfillment_(transactionsUrl, message, contributorName, ledgerUrl, tplFarmerForSunmintRow_(sunmintRow), treeCharge);
 
       // 4. Owner notification (best-effort; failures don't roll back the writes above).
       let emailSent = false;

@@ -70,7 +70,8 @@ const EXPORTS = ['tplComputeLegs_','tplResolveSource_','tplWriteLegs_','appendTr
   'tplResolvePlotFarmer_','tplPickPlotImage_','tplResolvePlotImage_','tplIsPlotStatusInvalid_',
   'TPL_PLOTS_TAB','TPL_PLOTS_FARMER_COL','TPL_LINKED_PLOT_ID_COL',
   'tplResolveSunmintRowIndex_','TPL_SUNMINT_TXID_COL','resolveManagedLedgerSpreadsheetUrl_','tplNormalizeLedgerUrl_','TPL_SHIPMENT_LEDGER_LISTING_TAB','TPL_SUNMINT_MESSAGE_ID_COL','TPL_SUNMINT_STATUS_COL',
-  'isGovernorByName_','isSentinelByName_','isAuthorizedOperator_','TPL_GOVERNORS_TAB'];
+  'isGovernorByName_','isSentinelByName_','isAuthorizedOperator_','TPL_GOVERNORS_TAB',
+  'tplFarmerForSunmintRow_','tplIsCfrSunmintRow_','TPL_CFR_PROGRAM_ACCOUNT'];
 (0, eval)(src + "\n;Object.assign(globalThis, {" + EXPORTS.join(',') + "});");
 
 const tplComputeLegs_ = globalThis.tplComputeLegs_;
@@ -570,6 +571,30 @@ t('SOURCE: webhook gate authorizes via isAuthorizedOperator_, not isGovernorByNa
     'doPost gate must call isAuthorizedOperator_');
   eq(/!\s*isGovernorByName_\(contributorName\)/.test(body), false,
     'doPost gate must not gate on isGovernorByName_ alone');
+});
+
+console.log('== CFR program account (option C, 2026-12-19) ==');
+function sunRow(colF, colJ, colU){ const r=new Array(22).fill(''); r[5]=colF||''; r[9]=colJ||''; r[20]=colU||''; return r; }
+t('CFR row (payload Submission Source) resolves to the program account', () => {
+  const r=sunRow('[TREE PLANTING EVENT]\r\n- Latitude: -3.5\r\n- Submission Source: https://cfr.truesight.me/\r\n--------', '', '');
+  eq(globalThis.tplIsCfrSunmintRow_(r), true);
+  eq(globalThis.tplFarmerForSunmintRow_(r), 'CFR Anapu Farmer Payouts');
+});
+t('CFR row (col U Submission Source) resolves to the program account even if col J is set', () => {
+  eq(globalThis.tplFarmerForSunmintRow_(sunRow('', 'Unknown', 'https://cfr.truesight.me/my-trees/')), 'CFR Anapu Farmer Payouts');
+});
+t('non-CFR row keeps col J (Contributor Name)', () => {
+  eq(globalThis.tplFarmerForSunmintRow_(sunRow('[TREE PLANTING EVENT]\n- Submission Source: https://sunmint.truesight.me/', 'Paulo Hernandez', '')), 'Paulo Hernandez');
+  eq(globalThis.tplFarmerForSunmintRow_(sunRow('', 'Paulo Hernandez', '')), 'Paulo Hernandez');
+});
+t('look-alike host is NOT CFR', () => {
+  eq(globalThis.tplIsCfrSunmintRow_(sunRow('- Submission Source: https://cfr.truesight.me.evil.com/', '', '')), false);
+});
+t('CFR link draws the pool booked under the program account', () => {
+  reset();
+  setMain('offchain transactions', poolGrid('CFR Anapu Farmer Payouts', 3));
+  eq(tplResolveSource_('CFR Anapu Farmer Payouts'), 'pool');
+  eq(tplResolveSource_('Claude Anthropic'), 'committed');
 });
 
 console.log('\n' + (fail === 0 ? 'ALL PASS' : 'FAILURES: ' + fail) + ' (' + pass + ' passed)');

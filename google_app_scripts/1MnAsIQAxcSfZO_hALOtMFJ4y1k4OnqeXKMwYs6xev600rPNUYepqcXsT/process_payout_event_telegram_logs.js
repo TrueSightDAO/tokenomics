@@ -133,6 +133,17 @@ var FPE_MAIN_LEDGER_LEDGER_URLS = [             // ledger URLs whose fulfilment 
 var FPE_CASH_IS_REVENUE = '';
 var FPE_INVENTORY_IS_REVENUE = 'N';
 
+// Named program account for CFR farmer settlement (Gary Teh, 2026-12-19 - "option C").
+// Every ledger leg of a CFR payout (cash out, -1 To Be Paid For, +1 Planted - Unassigned) is booked
+// under this one account instead of the per-recipient pk-hash, so the farmer liability, the settled
+// pool and the payout cash all net on a single line. MUST match RECON_CFR_PROGRAM_ACCOUNT in
+// process_tree_planting_telegram_logs.js and TPL_CFR_PROGRAM_ACCOUNT in process_tree_planting_link.js.
+var FPE_CFR_PROGRAM_ACCOUNT = 'CFR Anapu Farmer Payouts';
+
+// Per-execution memo of trees whose farmer liability (+1 To Be Paid For) is already on the main
+// ledger. Built once per run (the offchain tab is ~7k rows; a per-tree scan would blow the 6-min cap).
+var FPE_ACCRUAL_CACHE_ = null;
+
 /** Resolve the private `cfr program` spreadsheet (SS11.8). */
 function payoutEventCfrProgramSpreadsheet_() {
   var id = '';
@@ -380,6 +391,8 @@ function payoutEventCollectBankRefs_(values) {
  * @param {string} opts.contributor      row 'Fund Handler'
  * @param {boolean} opts.committed        the SunMint row already carries a Linked QR Code
  * @param {boolean} opts.qrLedgerIsMain   the linked QR's OWN ledger is the main ledger
+ * @param {boolean=} opts.accrued        false = no +1 To Be Paid For exists for this tree yet; a
+ *                                        leading +1 leg is added (late accrual). Omitted = true.
  * @return {Array<Object>}
  */
 function fpeComputeLegs_(opts) {
@@ -396,6 +409,17 @@ function fpeComputeLegs_(opts) {
     return { target: target, amount: amt, literal: literal, kind: 'inventory',
              isRevenue: FPE_INVENTORY_IS_REVENUE, contributor: contributor };
   }
+  // Late accrual (2026-12-19): a CFR planting submitted unsigned (no verified contributor) or without
+  // coordinates (INVALID at ingest) never gets its +1 "To Be Paid For" from reconcileTreePlanting_,
+  // so paying it would discharge a liability that was never booked and drive the balance negative.
+  // When the caller says no accrual exists, raise it in the same booking (+1 then -1, net zero).
+  var lateAccrual = opts.accrued === false ? [inv('main', 1, FPE_TO_BE_PAID_LITERAL)] : [];
+  return lateAccrual.concat(fpeSettlementLegs_(opts, cash, inv));
+}
+
+/** PR4 settlement legs proper (split out of fpeComputeLegs_ so the late-accrual leg can lead). */
+function fpeSettlementLegs_(opts, cash, inv) {
+  var amount = Number(opts.amount);
   if (opts.committed) {
     if (opts.qrLedgerIsMain) {
       // Same-ledger committed settlement: the tree's cash provision already sits on MAIN
@@ -545,6 +569,59 @@ function fpeWriteLeg_(leg, ctx) {
 }
 
 /**
+ * Ledger holder ("Fund Handler") for a payout's legs: the named CFR program account for CFR payouts
+ * (by program slug or cfr.truesight.me submission source), else the recipient pk-hash as before.
+ */
+function fpeLedgerHolder_(base) {
+  base = base || {};
+  if (payoutEventIsCfr_(base.program_slug, base.submission_source)) return FPE_CFR_PROGRAM_ACCOUNT;
+  return String(base.recipient_pk_hash || '');
+}
+
+/**
+ * Build the per-run accrual memo: every POSITIVE "Cacao Tree - To Be Paid For" row's Description on
+ * the main offchain tab. A tree counts as accrued when one names its tree id or its SunMint row
+ * marker ("SunMint Tree Planting row N", written by reconcileTreePlanting_). Returns null on read
+ * failure (callers then assume accrued - the pre-existing behaviour, never a double accrual).
+ */
+function fpeAccrualDescriptions_() {
+  if (FPE_ACCRUAL_CACHE_) return FPE_ACCRUAL_CACHE_;
+  try {
+    var sh = SpreadsheetApp.openById(FPE_MAIN_LEDGER_SPREADSHEET_ID).getSheetByName(FPE_MAIN_OFFCHAIN_TAB);
+    if (!sh) return null;
+    var last = sh.getLastRow();
+    var descs = [];
+    if (last >= 1) {
+      var data = sh.getRange(1, 1, last, 5).getValues();      // A..E
+      for (var i = 0; i < data.length; i++) {
+        if (String(data[i][4] || '').trim() !== FPE_TO_BE_PAID_LITERAL) continue;
+        if (!(Number(data[i][3]) > 0)) continue;
+        descs.push(String(data[i][1] || ''));
+      }
+    }
+    FPE_ACCRUAL_CACHE_ = { descs: descs };
+    return FPE_ACCRUAL_CACHE_;
+  } catch (e) {
+    Logger.log('fpeAccrualDescriptions_ failed: ' + e.message);
+    return null;
+  }
+}
+
+/** True when a +1 To Be Paid For already names this tree (id or SunMint row marker). */
+function fpeTreeIsAccrued_(treeId, sunRowNumber) {
+  var memo = fpeAccrualDescriptions_();
+  if (!memo) return true;                                         // unknown -> keep old behaviour
+  var id = String(treeId || '').trim();
+  var marker = sunRowNumber ? new RegExp('SunMint Tree Planting row ' + sunRowNumber + '(?!\\d)') : null;
+  for (var i = 0; i < memo.descs.length; i++) {
+    var d = memo.descs[i];
+    if (id && d.indexOf(id) !== -1) return true;
+    if (marker && marker.test(d)) return true;
+  }
+  return false;
+}
+
+/**
  * PR4 - book the SunMint settlement legs for a payout event that carries a `tree_planting_id`.
  * A `[PAYOUT EVENT]` with a tree_planting_id IS the `[FARMER PAYMENT EVENT]` of the plan (SS0.10) -
  * no new tag is introduced. Fail-closed: returns { booked:false, reason } and writes NOTHING when it
@@ -579,12 +656,17 @@ function fpeBookLedger_(base) {
       }
     }
 
+    var isCfr = payoutEventIsCfr_(base.program_slug, base.submission_source);
+    // Late accrual applies to CFR settlements only: their plantings are the ones that bypass
+    // reconcileTreePlanting_ (unsigned / coordinate-less web-form submissions).
+    var accrued = isCfr ? fpeTreeIsAccrued_(treeId, sun.rowNumber) : true;
     var legs = fpeComputeLegs_({
       amount: base.amount,
       currency: base.currency,
-      contributor: String(base.recipient_pk_hash || ''),
+      contributor: fpeLedgerHolder_(base),
       committed: committed,
-      qrLedgerIsMain: qrLedgerIsMain
+      qrLedgerIsMain: qrLedgerIsMain,
+      accrued: accrued
     });
     if (!legs.length) return { booked: false, reason: 'BAD_AMOUNT_OR_CURRENCY' };
 
@@ -595,6 +677,9 @@ function fpeBookLedger_(base) {
     var written = 0;
     for (var i = 0; i < legs.length; i++) {
       if (fpeWriteLeg_(legs[i], ctx)) written++;
+    }
+    if (!accrued && written > 0 && FPE_ACCRUAL_CACHE_) {
+      FPE_ACCRUAL_CACHE_.descs.push(ctx.description);              // keep the memo current this run
     }
     if (written !== legs.length) {
       return { booked: false, reason: 'PARTIAL_WRITE_' + written + '_OF_' + legs.length };
@@ -617,6 +702,7 @@ function processPayoutEventsFromTelegramChatLogs() {
     return { success: false, error: 'Could not obtain script lock; another run is in progress.' };
   }
   try {
+    FPE_ACCRUAL_CACHE_ = null;                                   // fresh accrual memo per run
     // Safety-net fallback: if Edgar's webhook URL is unset (dispatch.py logs
     // "no webhook URL ... GAS cron will process"), this hourly trigger is the ONLY
     // path that processes events. Mirror the registration sink; never let a trigger
