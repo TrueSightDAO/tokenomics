@@ -82,8 +82,12 @@ def test_pr5_writer_flags_partial_write_without_rollback():
 
 def test_pr5_call_site_passes_farmer_and_resolved_charge():
     src = _src()
-    assert "sunmintRow[TPL_SUNMINT_CONTRIBUTOR_NAME_COL], treeCharge)" in src
+    # Option C (2026-12-19): the farmer holder is resolved per row - the CFR program account for
+    # cfr.truesight.me rows, otherwise col J (Contributor Name) exactly as before.
+    assert "tplFarmerForSunmintRow_(sunmintRow), treeCharge)" in src
     assert "const TPL_SUNMINT_CONTRIBUTOR_NAME_COL = 9;" in src
+    body = src.split("function tplFarmerForSunmintRow_", 1)[1].split("\n}", 1)[0]
+    assert "sunmintRow[TPL_SUNMINT_CONTRIBUTOR_NAME_COL]" in body
 
 
 def test_pr53a_charge_source_is_currencies_col_u_not_retail_or_farm_cost():
@@ -205,7 +209,7 @@ def test_behavioral_harness():
         check=False,
     )
     assert proc.returncode == 0, f"link harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "0 failed" in proc.stdout
+    assert "ALL PASS" in proc.stdout  # the harness prints "ALL PASS (n passed)", never "0 failed"
 
 
 def test_pr62_plot_eligibility_filter_excludes_invalidated():

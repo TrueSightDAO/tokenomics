@@ -107,7 +107,7 @@ function payload(o){
   return lines.join('\n');
 }
 function tcRow(updateId, msg){ const r=new Array(18).fill(''); r[0]=updateId; r[3]='msg_'+updateId; r[6]=msg; return r; }
-function reset(){ tcGrid=[]; tcSheetSingleton=null; for(const k in opsSheets) delete opsSheets[k]; for(const k in cfrSheets) delete cfrSheets[k]; for(const k in mainSheets) delete mainSheets[k]; for(const k in managedSheets) delete managedSheets[k]; intakeWrites=0; }
+function reset(){ tcGrid=[]; tcSheetSingleton=null; for(const k in opsSheets) delete opsSheets[k]; for(const k in cfrSheets) delete cfrSheets[k]; for(const k in mainSheets) delete mainSheets[k]; for(const k in managedSheets) delete managedSheets[k]; intakeWrites=0; globalThis.FPE_ACCRUAL_CACHE_=null; }
 function setOps(n,g){ opsSheets[n]=makeSheet(n,g); }        // PR4 helpers
 function setMain(n,g){ mainSheets[n]=makeSheet(n,g); }
 function setManaged(n,g){ managedSheets[n]=makeSheet(n,g); }
@@ -357,7 +357,10 @@ t('PR4 e2e books 3 legs and marks tracking row BOOKED', ()=>{
   const r=processPayoutEventsFromTelegramChatLogs();
   eq(r.recorded,1);
   const tx=mainSheets['offchain transactions'].getDataRange().getValues();
-  eq(tx.length,3);
+  // CFR payout (slug crf-anapu) for a tree with no prior accrual: late +1 To Be Paid For leads the
+  // 3 settlement legs, all under the CFR program account (option C, 2026-12-19).
+  eq(tx.length,4);
+  tx.forEach(r=>eq(r[2],'CFR Anapu Farmer Payouts'));
   const st=tier1().map(x=>x[12]);
   if(st.indexOf('BOOKED')<0) throw new Error('tracking status not BOOKED: '+st.join(','));
 });
@@ -377,6 +380,66 @@ t('PR4 e2e partial write: tracking row flagged LEDGER_NOT_BOOKED + reason', ()=>
   if(st.indexOf('LEDGER_NOT_BOOKED')<0) throw new Error('tracking status not LEDGER_NOT_BOOKED: '+st.join(','));
   const em=tier1().map(x=>x[14]).join(' ');
   if(em.indexOf('PARTIAL_WRITE_1_OF_3')<0) throw new Error('error_message missing PARTIAL_WRITE_1_OF_3: '+em);
+});
+
+// ---- CFR program account + late accrual (option C, 2026-12-19) -------------
+t('CFR: holder is the program account (by slug), not the pk-hash', ()=>{
+  eq(fpeLedgerHolder_({program_slug:'crf-anapu',recipient_pk_hash:'pk-1'}),'CFR Anapu Farmer Payouts');
+  eq(fpeLedgerHolder_({program_slug:'',submission_source:'https://cfr.truesight.me/',recipient_pk_hash:'pk-1'}),'CFR Anapu Farmer Payouts');
+  eq(fpeLedgerHolder_({program_slug:'other',recipient_pk_hash:'pk-1'}),'pk-1');
+});
+t('accrued:false prepends +1 To Be Paid For (late accrual), net 0 liability', ()=>{
+  const legs=fpeComputeLegs_({amount:5,currency:'Brazilian Reis',contributor:'X',committed:false,accrued:false});
+  eq(legs.length,4);
+  eq(legs[0].literal,'Cacao Tree - To Be Paid For'); eq(legs[0].amount,1);
+  eq(legs[2].literal,'Cacao Tree - To Be Paid For'); eq(legs[2].amount,-1);
+  eq(legs[3].literal,'Cacao Tree Planted - Unassigned');
+});
+t('CFR payout with NO prior accrual books late accrual under the program account', ()=>{
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-CFR-1',''));
+  setMain('offchain transactions', []);
+  const res=fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',recipient_pk_hash:'pk-1',tree_planting_id:'T-CFR-1',bank_ref:'E1'});
+  eq(res.booked,true); eq(res.legs,4);
+  const tx=mainSheets['offchain transactions'].getDataRange().getValues();
+  eq(tx.length,4);
+  tx.forEach(r=>eq(r[2],'CFR Anapu Farmer Payouts'));
+  eq(tx[0][3],1); eq(tx[0][4],'Cacao Tree - To Be Paid For');
+  eq(tx[1][3],-5); eq(tx[2][3],-1); eq(tx[3][3],1);
+});
+t('CFR payout whose tree IS accrued (by tree id) books no extra leg', ()=>{
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-CFR-2',''));
+  setMain('offchain transactions', [['d','catch-up: Trees: T-CFR-2, T-OTHER','CFR Anapu Farmer Payouts',1,'Cacao Tree - To Be Paid For','','N']]);
+  const res=fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',recipient_pk_hash:'pk-1',tree_planting_id:'T-CFR-2',bank_ref:'E2'});
+  eq(res.booked,true); eq(res.legs,3);
+});
+t('CFR payout whose tree IS accrued (by SunMint row marker) books no extra leg; row 2 != row 20', ()=>{
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-CFR-3',''));   // tree sits on SunMint row 2
+  setMain('offchain transactions', [['d','SunMint farmer settlement (system): +1 ... (SunMint Tree Planting row 20)','X',1,'Cacao Tree - To Be Paid For','','N']]);
+  let res=fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',recipient_pk_hash:'pk-1',tree_planting_id:'T-CFR-3',bank_ref:'E3'});
+  eq(res.legs,4,'row 20 marker must not match row 2');
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-CFR-3',''));
+  setMain('offchain transactions', [['d','SunMint farmer settlement (system): +1 ... (SunMint Tree Planting row 2)','X',1,'Cacao Tree - To Be Paid For','','N']]);
+  res=fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',recipient_pk_hash:'pk-1',tree_planting_id:'T-CFR-3',bank_ref:'E3'});
+  eq(res.legs,3);
+});
+t('a second payout for the same tree in one run does not re-accrue (memo updated)', ()=>{
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-CFR-4',''));
+  setMain('offchain transactions', []);
+  eq(fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',tree_planting_id:'T-CFR-4',bank_ref:'E4'}).legs,4);
+  eq(fpeBookLedger_({program_slug:'crf-anapu',amount:5,currency:'Brazilian Reis',tree_planting_id:'T-CFR-4',bank_ref:'E5'}).legs,3);
+});
+t('non-CFR payout unchanged: pk-hash holder, no late accrual', ()=>{
+  reset();
+  setOps('SunMint Tree Planting', sunmintGrid('T-NC-1',''));
+  setMain('offchain transactions', []);
+  const res=fpeBookLedger_({program_slug:'other',amount:5,currency:'BRL',recipient_pk_hash:'pk-9',tree_planting_id:'T-NC-1'});
+  eq(res.legs,3);
+  mainSheets['offchain transactions'].getDataRange().getValues().forEach(r=>eq(r[2],'pk-9'));
 });
 
 console.log('\n'+pass+' passed, '+fail+' failed');

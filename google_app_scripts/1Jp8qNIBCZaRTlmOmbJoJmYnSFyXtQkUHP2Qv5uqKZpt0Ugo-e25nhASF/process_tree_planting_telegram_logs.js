@@ -583,7 +583,7 @@ function processTelegramLogsLocked_() {
               ].concat(sunmintTxAndSigColumnTail_(sunMintRequestTxCol, requestTxId, sunMintSigCol, publicSignature === 'N/A' ? '' : publicSignature)));
 
               const treePlantingRowNumber = sunMintTab.getLastRow();
-              if (rowStatus === 'NEW') reconcileTreePlanting_(contributorName, treePlantingRowNumber); // PR3
+              if (rowStatus === 'NEW') reconcileTreePlanting_(contributorName, treePlantingRowNumber, contributionMade); // PR3
               sendTreePlantingNotification([
                 row[0], row[1], row[2], row[3], row[4], contributionMade, row[11], fileId,
                 photoUrl, contributorName, latitude, longitude, rowStatus, species, commitUrl || "N/A",
@@ -660,7 +660,7 @@ function processTelegramLogsLocked_() {
           ].concat(sunmintTxAndSigColumnTail_(sunMintRequestTxCol, requestTxId, sunMintSigCol, publicSignature === 'N/A' ? '' : publicSignature)));
 
           const treePlantingRowNumber = sunMintTab.getLastRow();
-          if (rowStatus === 'NEW') reconcileTreePlanting_(contributorName, treePlantingRowNumber); // PR3
+          if (rowStatus === 'NEW') reconcileTreePlanting_(contributorName, treePlantingRowNumber, contributionMade); // PR3
           sendTreePlantingNotification([
             row[0], row[1], row[2], row[3], row[4], contributionMade, row[11], fileId,
             photoUrl, contributorName, latitude, longitude, rowStatus, species, commitUrl,
@@ -720,12 +720,34 @@ const RECON_ASSET_RECEIPTS_TAB = 'Asset Receipts';
 const SUNMINT_CONTRIBUTOR_NAME_COL = 9;   // Column J (0-based) — Contributor Name (§1.7 match key)
 const SUNMINT_PAYMENT_EVENT_REF_COL = 20; // Column U (0-based) — Payment Event Ref (PR3)
 
+// CFR program account (Gary Teh, 2026-12-19 - "option C"). CFR farmers submit through the
+// cfr.truesight.me web form without a registered DAO signature, so contributorName resolves to
+// 'Unknown' and the liability was never booked. A CFR-origin planting with no verified contributor
+// now books its farmer settlement under this named account - the SAME holder the payout processor
+// discharges against. MUST match FPE_CFR_PROGRAM_ACCOUNT (process_payout_event_telegram_logs.js)
+// and TPL_CFR_PROGRAM_ACCOUNT (process_tree_planting_link.js).
+const RECON_CFR_PROGRAM_ACCOUNT = 'CFR Anapu Farmer Payouts';
+const RECON_CFR_ORIGIN_HOST = 'cfr.truesight.me';
+
+/** True when a [TREE PLANTING EVENT] payload's `- Submission Source:` host is cfr.truesight.me. */
+function isCfrOriginPlanting_(contributionMade) {
+  const m = String(contributionMade || '').match(/^- Submission Source:\s*(\S+)/m);
+  if (!m) return false;
+  const src = m[1].trim();
+  const hm = src.match(/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/([^\/\s?#]+)/);
+  const host = (hm ? hm[1] : src.split('/')[0]).toLowerCase().replace(/:\d+$/, '');
+  return host === RECON_CFR_ORIGIN_HOST;
+}
+
 /**
  * Reconcile one newly-confirmed planting against the farmer's open `Cacao Tree Purchased - Not
  * Planted` balance. Never throws — a ledger hiccup must not break ingestion.
  */
-function reconcileTreePlanting_(contributorName, sunMintRowNumber) {
+function reconcileTreePlanting_(contributorName, sunMintRowNumber, contributionMade) {
   try {
+    if ((!contributorName || contributorName === 'Unknown') && isCfrOriginPlanting_(contributionMade)) {
+      contributorName = RECON_CFR_PROGRAM_ACCOUNT;   // unsigned CFR planting -> program account
+    }
     if (!contributorName || contributorName === 'Unknown') {
       Logger.log('reconcileTreePlanting_: skipped (no verified contributor name)');
       return;

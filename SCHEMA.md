@@ -2156,6 +2156,24 @@ Introduced/tracked by `SUNMINT_FARMER_SETTLEMENT_AND_BATCH_LINK_PLAN.md`.
 | `Cacao Tree - To Be Paid For` | Liability | A planting confirmed before payment was made (accrued obligation). **Always sits on the main ledger.** Discharged `-1` by `[FARMER PAYMENT EVENT]`. |
 | `Cacao Tree Planted - Unassigned` | Asset (settled pool) | Confirmed tree with no QR claimed yet — the pool the link event draws from. |
 
+**CFR program account (Gary Teh, 2026-12-19).** All three tree literals for the CFR Anapu cohort are
+held by one named account, **`CFR Anapu Farmer Payouts`**, instead of per-farmer names or the payout
+recipient's pk-hash. CFR farmers submit unsigned through `cfr.truesight.me`, so there is no verified
+contributor to key on:
+- `process_tree_planting_telegram_logs.js` — an unsigned CFR-origin planting books its Path A/B
+  reconciliation under the program account (was: skipped as `Unknown`).
+- `process_payout_event_telegram_logs.js` — a CFR `[PAYOUT EVENT]` (slug `crf-anapu` or a
+  `cfr.truesight.me` source) books every leg under the program account (was: `recipient_pk_hash`). If
+  the paid tree has no `+1 To Be Paid For` on record (planting arrived without coordinates → `INVALID`,
+  so it never reconciled), the booking leads with a **late accrual** `+1` so the liability nets to 0
+  instead of going negative.
+- `process_tree_planting_link.js` — a CFR-origin SunMint row resolves its farmer-side holder to the
+  program account, so the link draws the settled pool (was: fell back to the governor's name, never
+  found the pool, and booked the reimbursement cash legs under the governor).
+
+Payout cash leaves the program account, so fund it before or alongside each payout (e.g. a transfer
+from the funder's USD/Brazilian Reis balance), as for the 2026-12-17 185-tree payout.
+
 **Where the pool unit is minted vs consumed.** `Cacao Tree Planted - Unassigned` is **created** by a reconciliation match (PR3, Path A), by a `[FARMER PAYMENT EVENT]` settlement of an uncommitted unit (PR4, Path B), and by a **`[PLOT FINANCING EVENT]` advance** (PR10b) — the DAO financing N trees up front (`-amount` cash + `+N Planted - Unassigned`, both on **main**). It is **consumed** `-1` when a `[TREE PLANTING LINK EVENT]` draws on it. A `[PLOT FINANCING EVENT]` additionally seeds the `SunMint Plots` col T `Farmer` registry (see the `Plot Financing` sheet section).
 
 ---
