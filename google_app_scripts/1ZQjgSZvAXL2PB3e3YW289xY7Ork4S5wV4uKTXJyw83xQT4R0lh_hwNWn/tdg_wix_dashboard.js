@@ -109,6 +109,66 @@ var CURRENCIES_SHEET_NAME = "Currencies";
 // Sales identification keywords (case-insensitive)
 var SALES_KEYWORDS = ['sale', 'sales', 'sold', 'purchase', 'payment'];
 
+// Ledger event tags that are never customer sales, even when their narrative
+// happens to contain a sales keyword (a tree-link note saying "sold to X", a
+// liability settlement crediting a member). Matched as a description prefix.
+var NON_SALE_EVENT_TAGS = ['[TREE PLANTING LINK EVENT]', '[DAO LIABILITY SETTLEMENT EVENT]'];
+
+/**
+ * True when the description starts with an event tag that is never a sale.
+ * @param {*} description - Column B description cell
+ * @return {boolean}
+ */
+function isNonSaleEventDescription_(description) {
+  var d = String(description || '').trim().toUpperCase();
+  for (var i = 0; i < NON_SALE_EVENT_TAGS.length; i++) {
+    if (d.indexOf(NON_SALE_EVENT_TAGS[i]) === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Build a matcher for internal transfers on the 'offchain transactions' sheet.
+ *
+ * A positive USD leg that is exactly offset by a negative USD leg with the same
+ * date and the same description is one entry moving money between members (e.g.
+ * funding a farmer payout from a member's USD balance), not a customer sale, even
+ * if its narrative contains "payment". Each negative leg offsets at most one
+ * positive leg.
+ *
+ * @param {Array<Array>} values - rows read from the sheet (columns A..G)
+ * @return {function(Array): boolean} returns true (and consumes the match) when
+ *     the given positive USD row is offset by a negative leg
+ */
+function buildOffchainOffsetMatcher_(values) {
+  var negatives = {};
+  function legKey(row, cents) {
+    return String(row[0]) + '\u0001' + String(row[1] || '') + '\u0001' + cents;
+  }
+  for (var i = 0; i < values.length; i++) {
+    var r = values[i];
+    if (String(r[4] || '').trim() !== 'USD') {
+      continue;
+    }
+    var a = parseFloat(r[3]) || 0;
+    if (a < 0) {
+      var k = legKey(r, Math.round(-a * 100));
+      negatives[k] = (negatives[k] || 0) + 1;
+    }
+  }
+  return function (row) {
+    var amt = parseFloat(row[3]) || 0;
+    var key = legKey(row, Math.round(amt * 100));
+    if (negatives[key] > 0) {
+      negatives[key]--;
+      return true;
+    }
+    return false;
+  };
+}
+
 // Solana wallet address for the USDT vault
 var solanaUsdtVaultWalletAddress = "BkcbCEnD14C7cYiN6VwpYuGmpVrjfoRwobhQQScBugqQ";
 
@@ -1289,6 +1349,7 @@ function extract30DaysSalesFromOffchain(sheet, cutoffDate) {
     // Process rows starting from row 4 (index 3)
     var dataRange = sheet.getRange(4, 1, lastRow - 3, 7);
     var values = dataRange.getValues();
+    var isOffsetLeg = buildOffchainOffsetMatcher_(values);
     
     for (var i = 0; i < values.length; i++) {
       var row = values[i];
@@ -1330,7 +1391,8 @@ function extract30DaysSalesFromOffchain(sheet, cutoffDate) {
         }
         
         // Filter: USD currency, positive amount, and (Is Revenue = TRUE OR has sale keyword)
-        if (currency === 'USD' && amount > 0 && (isRevenueFlag || hasSaleKeyword)) {
+        if (currency === 'USD' && amount > 0 && (isRevenueFlag || hasSaleKeyword) &&
+            !isNonSaleEventDescription_(row[1]) && !isOffsetLeg(row)) {
           totalSales += amount;
         }
       } catch (e) {
@@ -2306,6 +2368,11 @@ function isSaleTransaction(description, hasEquityMatch, hasLiabilityMatch) {
     return false;
   }
   
+  // Exclude ledger events that are never customer sales
+  if (isNonSaleEventDescription_(description)) {
+    return false;
+  }
+  
   var descriptionLower = String(description).toLowerCase();
   
   // Exclude if it's a capital injection (has matching Equity transaction)
@@ -2522,6 +2589,7 @@ function extractCurrentMonthSalesFromOffchain(sheet, currentMonth) {
     // Process rows starting from row 4 (index 3)
     var dataRange = sheet.getRange(4, 1, lastRow - 3, 7);
     var values = dataRange.getValues();
+    var isOffsetLeg = buildOffchainOffsetMatcher_(values);
     
     for (var i = 0; i < values.length; i++) {
       var row = values[i];
@@ -2564,7 +2632,8 @@ function extractCurrentMonthSalesFromOffchain(sheet, currentMonth) {
         }
         
         // Filter: USD currency, positive amount, and (Is Revenue = TRUE OR has sale keyword)
-        if (currency === 'USD' && amount > 0 && (isRevenueFlag || hasSaleKeyword)) {
+        if (currency === 'USD' && amount > 0 && (isRevenueFlag || hasSaleKeyword) &&
+            !isNonSaleEventDescription_(row[1]) && !isOffsetLeg(row)) {
           totalSales += amount;
         }
       } catch (e) {
