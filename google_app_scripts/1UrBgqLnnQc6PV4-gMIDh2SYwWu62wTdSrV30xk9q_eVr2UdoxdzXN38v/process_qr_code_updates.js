@@ -196,19 +196,16 @@ function decideGuardianWrite_(ownerValue, existingValue, nextValue, overrideSign
     };
   }
 
-  // Rule 2: never clobber an existing, different value without an allowlisted override.
+  // Rule 2: never clobber an existing, different value.
+  // KAN-311: the '- Guardian Override Signer:' line is TEXT typed into the message, not
+  // the verified signer, so Apps Script can no longer honour it. An override is only
+  // applied by Edgar's native qr_code_update, which checks the signature-verified
+  // submitter (governor or admin/sophia). `overrideSigner` is kept for the log only.
   if (existing && existing !== next) {
-    const signer = String(overrideSigner == null ? '' : overrideSigner).trim().toLowerCase();
-    const allow = GUARDIAN_OVERRIDE_SIGNERS.map(function (e) {
-      return String(e).toLowerCase();
-    });
-    if (!signer || allow.indexOf(signer) === -1) {
-      return {
-        allowed: false,
-        reason: 'already holds "' + existing + '"; a governor/admin override is required to change it'
-      };
-    }
-    return { allowed: true, overridden: true, priorValue: existing, signer: signer };
+    return {
+      allowed: false,
+      reason: 'already holds "' + existing + '"; overrides are applied only by Edgar (verified signer, KAN-311)'
+    };
   }
 
   return { allowed: true, overridden: false };
@@ -260,11 +257,12 @@ function testGuardianWriteGuard_() {
     ['owner set, empty cell',                        'b@x.com', '',        'Kid',   null,                  true,  true],
     ['owner set, same value (idempotent)',           'b@x.com', 'Kid',     'Kid',   null,                  true,  true],
     ['owner set, different, no override',            'b@x.com', 'Kid',     'Other', null,                  true,  false],
-    ['owner set, different, governor override',      'b@x.com', 'Kid',     'Other', 'admin@truesight.me',  true,  true],
+    ['owner set, different, text override ignored',  'b@x.com', 'Kid',     'Other', 'admin@truesight.me',  true,  false],
     ['owner set, different, NON-allowlisted signer', 'b@x.com', 'Kid',     'Other', 'attacker@evil.com',   true,  false],
     ['no owner, guardian write refused',             '',        '',        'Kid',   null,                  true,  false],
     ['no owner, Owner Email cell itself (claim)',    '',        '',        'b@x.com', null,                false, true],
-    ['no owner, cannot overwrite existing owner',    '',        'old@x.com','new@x.com', null,              false, false]
+    ['no owner, cannot overwrite existing owner',    '',        'old@x.com','new@x.com', null,              false, false],
+    ['owner overwrite with text override refused',   '',        'old@x.com','new@x.com', 'admin@truesight.me', false, false]
   ];
   let pass = 0;
   cases.forEach(function (c) {
